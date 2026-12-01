@@ -1,13 +1,9 @@
-[mcp_servers]
-
 [mcp_servers.work_worker]
 command = "work-worker"
-args = ["mcp", "--session-source", "codex-tools"]
-env_vars = ["CODEX_TOOLS_RUN", "WORK_WORKER_HOME"]
+args = [ "mcp", "--session-source", "codex-tools" ]
+env_vars = [ "CODEX_TOOLS_RUN", "WORK_WORKER_HOME" ]
 enabled = true
 startup_timeout_sec = 30
-
-[mcp_servers.work_worker.tools]
 
 [mcp_servers.work_worker.tools.ww_participants]
 approval_mode = "approve"
@@ -33,10 +29,11 @@ approval_mode = "approve"
 [mcp_servers.work_worker.tools.ww_history]
 approval_mode = "approve"
 
-[hooks]
+[mcp_servers.hubhead]
+command = "hubhead-mcp"
+args = [ "serve" ]
 
 [[hooks.PostToolUse]]
-
 [[hooks.PostToolUse.hooks]]
 type = "command"
 command = "work-worker urgent-hook"
