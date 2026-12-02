@@ -650,7 +650,15 @@ def run(arguments):
 def main():
     args = sys.argv[1:]
     if not args or args[0] in ['help', '--help', '-h']:
-        print('codex-tools run [Codex arguments]\ncodex-tools status [--session ID] [--json]\ncodex-tools time --session ID [--reset-task] [--json]\ncodex-tools doctor\ncodex-tools browser\ncodex-tools history [--apply] [--config PATH]')
+        print(
+            'codex-tools run [Codex arguments]\n'
+            'codex-tools status [--session ID] [--json]\n'
+            'codex-tools time --session ID [--reset-task] [--json]\n'
+            'codex-tools doctor\n'
+            'codex-tools browser\n'
+            'codex-tools chrome-profile [--print]\n'
+            'codex-tools history [--apply] [--config PATH]'
+        )
         return 0
     if args[0] == 'run':
         return run(args[1:])
@@ -662,6 +670,8 @@ def main():
         return subprocess.call(['python3', str(ROOT / 'history.py'), *args[1:]])
     if args[0] == 'browser':
         return subprocess.call([str(pathlib.Path.home() / '.local/bin/codex-browser-guard'), *args[1:]])
+    if args[0] == 'chrome-profile':
+        return subprocess.call([sys.executable, str(ROOT / 'chrome-profile.py'), *args[1:]])
     if args[0] == 'doctor':
         print('tmux: ' + (tmux_path() or 'missing'))
         print('session hook: trust codex-tools entries in /hooks')
