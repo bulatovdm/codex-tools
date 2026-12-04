@@ -196,6 +196,20 @@ class ResumeRunsTests(unittest.TestCase):
         self.assertIn('работает в фоне', output.getvalue())
         self.assertNotIn('обычный список', output.getvalue())
 
+    def test_compressed_rollout_is_listed_selected_and_recognized_by_id(self):
+        self.write_saved()
+        rollout = self.home / '.codex' / (SAVED + '.jsonl')
+        compressed = rollout.with_suffix('.jsonl.zst')
+        rollout.rename(compressed)
+        with patch.object(Path, 'home', return_value=self.home):
+            self.assertTrue(self.module.known_thread(SAVED))
+            with patch.object(self.module, 'live_runs', return_value=[]), patch('builtins.input', return_value='1'):
+                selected = self.module.reuse_resume('/fixture/tmux', ['resume'], str(self.home))
+            self.assertEqual(selected, ('native', ['resume', SAVED]))
+            compressed.unlink()
+            self.assertFalse(self.module.known_thread(SAVED))
+            self.assertEqual(self.module.saved_sessions(str(self.home), False), [])
+
     def test_saved_name_has_priority_over_prompt_and_index_title(self):
         self.write_saved(session=SESSION, name='Моё точное имя')
         index = self.home / '.codex/session_index.jsonl'

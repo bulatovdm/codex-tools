@@ -307,6 +307,13 @@ def resume_request(arguments, cwd):
     return request if found else None
 
 
+def rollout_exists(rollout):
+    if not isinstance(rollout, str):
+        return False
+    path = pathlib.Path(rollout)
+    return path.is_file() or (path.suffix == '.jsonl' and path.with_suffix('.jsonl.zst').is_file())
+
+
 def known_thread(native):
     """True when the native catalog has a resumable thread with this exact ID."""
     database = pathlib.Path(os.environ.get('CODEX_HOME', str(pathlib.Path.home() / '.codex'))) / 'state_5.sqlite'
@@ -316,7 +323,7 @@ def known_thread(native):
         with sqlite3.connect('file:' + str(database) + '?mode=ro', uri=True, timeout=0.5) as connection:
             row = connection.execute('SELECT rollout_path FROM threads WHERE id = ? AND archived = 0',
                                      (native,)).fetchone()
-        return bool(row) and isinstance(row[0], str) and pathlib.Path(row[0]).is_file()
+        return bool(row) and rollout_exists(row[0])
     except (OSError, sqlite3.Error):
         return False
 
@@ -374,7 +381,7 @@ def saved_sessions(cwd, all_projects, include_non_interactive=False):
             rows = connection.execute(
                 'SELECT id, cwd, name, title, recency_at_ms, rollout_path FROM threads '
                 'WHERE archived = 0 AND source IN (' + ','.join('?' for _ in sources) + ') '
-                'ORDER BY recency_at_ms DESC LIMIT 1000', sources).fetchall()
+                'ORDER BY recency_at_ms DESC', sources).fetchall()
     except (OSError, sqlite3.Error):
         return []
     sessions = []
@@ -386,7 +393,7 @@ def saved_sessions(cwd, all_projects, include_non_interactive=False):
                 continue
             if not all_projects and project_directory(directory) != project_directory(cwd):
                 continue
-            if not isinstance(rollout, str) or not pathlib.Path(rollout).is_file():
+            if not rollout_exists(rollout):
                 continue
         except (ValueError, TypeError, OSError, RuntimeError):
             continue
