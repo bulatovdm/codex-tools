@@ -22,10 +22,11 @@ STANDARD_RATES = {
     'gpt-6-sol': (2, .20, 2.50, 10),
     'gpt-6-luna': (.10, .01, .125, .50),
 }
-CACHE_VERSION = 4
+CACHE_VERSION = 6
 MAX_LINE_BYTES = 1024 * 1024
 METADATA = re.compile(
-    rb'"(?:session_meta|turn_context|token_count|token_usage_record|thread_settings_applied|'
+    rb'"(?:item_completed|[a-z_]+_call|session_meta|turn_context|token_count|'
+    rb'token_usage_record|thread_settings_applied|'
     rb'task_started|task_complete|turn_aborted|task_failed)"'
 )
 ZERO = (0, 0, 0, 0)
@@ -58,10 +59,11 @@ def record_pace_boundary(state, event, payload):
         tier = settings.get('service_tier') if isinstance(settings, dict) else None
         if isinstance(tier, str) and tier != state['tier']:
             state['tier'] = tier
+            state.pop('last_generation', None)
             if turn and turn['completed_at'] is None:
                 # A request already in flight can finish after a tier switch.
                 # Its first new count establishes a baseline for this tier.
-                turn.update(since=None, output_tokens=0, sample_at=None)
+                turn.update(since=None, output_tokens=0, sample_at=None, mixed=True, generation=None)
             else:
                 state['turn'] = None
     elif kind == 'task_started':
@@ -69,18 +71,70 @@ def record_pace_boundary(state, event, payload):
         turn_id = payload.get('turn_id')
         state['turn'] = (
             {
-                'id': turn_id, 'started_at': at, 'since': at, 'output_tokens': 0,
-                'completed_at': None, 'sample_at': None, 'recorded_output': None, 'baseline': 0,
+                'id': turn_id,
+                'started_at': at,
+                'since': at,
+                'output_tokens': 0,
+                'mixed': False,
+                'text_interval': None,
+                'generation': None,
+                'completed_at': None,
+                'sample_at': None,
+                'recorded_output': None,
+                'baseline': 0,
             }
             if at is not None and isinstance(turn_id, str) else None
         )
     elif turn and turn['id'] == payload.get('turn_id'):
-        if kind == 'task_complete':
+        if kind == 'item_completed' and turn['completed_at'] is None:
+            item = payload.get('item')
+            if not isinstance(item, dict) or item.get('type') != 'AgentMessage':
+                return
+            start = payload.get('started_at_ms')
+            end = payload.get('completed_at_ms')
+            if (
+                item.get('phase') == 'final_answer'
+                and turn['text_interval'] is None
+                and type(start) is int
+                and type(end) is int
+                and end > start >= turn['started_at'] * 1000 - 1
+            ):
+                turn['text_interval'] = [start, end]
+            else:
+                turn['mixed'] = True
+        elif kind == 'task_complete':
             turn['completed_at'] = event_time(event)
+            if turn['completed_at'] and turn['generation'] is not None:
+                fork = state['forked_at']
+                if not isinstance(fork, str) or event['timestamp'] >= fork:
+                    state['last_generation'] = turn['generation']
             if turn['completed_at'] is None:
                 state['turn'] = None
         elif kind in ('turn_aborted', 'task_failed'):
             state['turn'] = None
+
+
+def sample_generation(turn, payload, at):
+    # Only a single timed final message can be matched to the response token count.
+    usage = payload.get('usage')
+    interval = turn['text_interval']
+    mixed = turn['mixed']
+    turn.update(text_interval=None, mixed=False)
+    if mixed or not interval or not isinstance(usage, dict):
+        return
+    start, end = interval
+    duration = end - start
+    output = usage.get('output_tokens')
+    reasoning = usage.get('reasoning_output_tokens')
+    if (
+        type(output) is int
+        and type(reasoning) is int
+        and 0 <= reasoning <= output - 100
+        and duration >= 1000
+        and end <= at * 1000 + 1
+        and (turn['sample_at'] is None or start >= turn['sample_at'] * 1000 - 1)
+    ):
+        turn['generation'] = (output - reasoning) * 1000 / duration
 
 
 def record_usage(state, raw):
@@ -95,12 +149,22 @@ def record_usage(state, raw):
     payload = event['payload']
     if event.get('type') == 'session_meta':
         state['openai'] = payload.get('model_provider') == 'openai'
+        state.pop('last_generation', None)
         if payload.get('forked_from_id'):
             state['forked_at'] = payload.get('timestamp') or event.get('timestamp')
         return
     if event.get('type') == 'turn_context':
         model = payload.get('model')
-        state['model'] = model if isinstance(model, str) and len(model) <= 128 else ''
+        model = model if isinstance(model, str) and len(model) <= 128 else ''
+        if model != state['model']:
+            state.pop('last_generation', None)
+        state['model'] = model
+        return
+    if event.get('type') == 'response_item':
+        turn = state['turn']
+        kind = payload.get('type')
+        if turn and str(kind).endswith('_call'):
+            turn['mixed'] = True
         return
     if event.get('type') == 'token_usage_record':
         turn = state['turn']
@@ -111,6 +175,7 @@ def record_usage(state, raw):
                 output = usage[3]
                 previous = turn['recorded_output']
                 if previous is None or output > previous:
+                    sample_generation(turn, payload, at)
                     turn['recorded_output'] = output
                     if turn['since'] is None or (previous is None and turn['since'] != turn['started_at']):
                         turn.update(since=at, baseline=output)
@@ -255,17 +320,28 @@ def estimate_usd(bucket, counts):
 def turn_pace(data, live_since):
     tier = TIERS.get(data['tier'])
     turn = data['turn']
-    if turn is None:
-        return {'tier': tier, 'state': 'idle', 'output_tokens_per_second': None}
+    if turn is None or (
+        turn['completed_at'] is None
+        and (live_since is None or turn['started_at'] < live_since)
+    ):
+        return {
+            'tier': tier,
+            'state': 'idle',
+            'output_tokens_per_second': None,
+            'generation_tokens_per_second': None,
+        }
     end = turn['completed_at']
-    if end is None and (live_since is None or turn['started_at'] < live_since):
-        return {'tier': tier, 'state': 'idle', 'output_tokens_per_second': None}
     seconds = turn['sample_at'] - turn['since'] if turn['sample_at'] is not None else 0
     speed = turn['output_tokens'] / seconds if seconds > 0 and turn['output_tokens'] else None
-    return {
-        'tier': tier, 'state': 'completed' if end is not None else 'running',
+    pace = {
+        'tier': tier,
+        'state': 'completed' if end is not None else 'running',
         'output_tokens_per_second': speed,
+        'generation_tokens_per_second': turn['generation'],
     }
+    if turn['generation'] is None and data.get('last_generation') is not None:
+        pace['last_generation_tokens_per_second'] = data['last_generation']
+    return pace
 
 
 def session_token_usage(members, directory, home, budget=None, *, pace_thread=None, live_since=None):

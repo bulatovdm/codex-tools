@@ -464,13 +464,82 @@ def configure_lifecycle(tmux, directory):
                     'destroy-unattached', 'off', '\\;', 'detach-client'], check=True)
 
 
+def configure_background(tmux, directory):
+    prefix = [tmux, '-L', 'codex-tools-' + directory.name, '-f', '/dev/null']
+    result = subprocess.run(
+        [*prefix, 'display-message', '-p', '-t', 'codex', '#{pane_pid}'],
+        capture_output=True,
+        text=True,
+    )
+    pane_pid = (result.stdout or '').strip()
+    if result.returncode or not pane_pid.isdigit():
+        return
+    script = ['/usr/bin/python3', str(ROOT / 'background.py'), str(int(pane_pid))]
+    popup = [
+        'display-popup',
+        '-E',
+        '-w',
+        '90%',
+        '-h',
+        '70%',
+        shlex.join([*script, '--popup']),
+    ]
+    subprocess.run([*prefix, 'bind-key', '-n', 'MouseDown1StatusLeft', *popup], check=True)
+    subprocess.run([*prefix, 'bind-key', 'B', *popup], check=True)
+    count = shlex.join(script)
+    button = f'#[align=right,range=left,bg=colour237,fg=colour117,bold] В фоне: #({count}) ▸ #[norange,nobold]'
+    clock = panel_command(directory, 2, '#{e|-:#{client_width},22}')
+    subprocess.run([*prefix, 'set-option', '-g', 'status-format[3]', clock + button], check=True)
+
+
+def panel_command(directory, index, width='#{client_width}'):
+    args = [
+        '/usr/bin/python3',
+        str(ROOT / 'status.py'),
+        '--run',
+        directory.name,
+        '--tmux',
+        '--grouped',
+        '--width',
+        width,
+    ]
+    if index >= 0:
+        args.extend(['--agents', '--agent-row', str(index)])
+    return '#(' + shlex.join(args) + ')'
+
+
+def configure_agent_clicks(tmux, directory):
+    prefix = [tmux, '-L', 'codex-tools-' + directory.name, '-f', '/dev/null']
+    command = shlex.join([
+        '/usr/bin/python3',
+        str(ROOT / 'agent_nav.py'),
+        tmux,
+        directory.name,
+    ])
+    # Only the fixed-width range ID reaches the helper, never the displayed nickname.
+    binding = [
+        'bind-key',
+        '-n',
+        'MouseDown1Status',
+        'if-shell',
+        '-F',
+        '#{m:a??????????????,#{mouse_status_range}}',
+        'run-shell -b ' + shlex.quote(command + ' #{q:mouse_status_range}'),
+        'switch-client -t =',
+    ]
+    subprocess.run([*prefix, *binding], check=True)
+
+
 def configure_agent_status(tmux, directory):
     prefix = [tmux, '-L', 'codex-tools-' + directory.name, '-f', '/dev/null']
-    subprocess.run([*prefix, 'set-option', '-g', 'status', '2'], check=True)
-    for index in range(4):
-        command = shlex.join(['/usr/bin/python3', str(ROOT / 'status.py'), '--run', directory.name,
-                              '--tmux', '--agents', '--agent-row', str(index), '--width', '#{client_width}'])
-        subprocess.run([*prefix, 'set-option', '-g', 'status-format[' + str(index + 1) + ']', '#(' + command + ')'], check=True)
+    subprocess.run([*prefix, 'set-option', '-g', 'status-style', 'fg=colour250,bg=colour234'], check=True)
+    for index in range(5):
+        option = f'status-format[{index}]'
+        command = panel_command(directory, index - 1)
+        subprocess.run([*prefix, 'set-option', '-g', option, command], check=True)
+    configure_background(tmux, directory)
+    configure_agent_clicks(tmux, directory)
+    subprocess.run([*prefix, 'set-option', '-g', 'status', '5'], check=True)
 
 
 def attach_with_close_marker(tmux, directory):

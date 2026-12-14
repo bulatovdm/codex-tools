@@ -34,6 +34,35 @@ class StatusTests(unittest.TestCase):
         (self.listeners / (str(pid) + '.session')).write_text(session)
         (self.listeners / (str(pid) + '.filter')).write_text('empirika\nЛендинг\n')
 
+    def test_grouped_panel_width_and_listener(self):
+        import re
+
+        self.listener('ours')
+        info = status.collect(self.project, 'ours', self.environment, self.root)
+        info['session_name'] = '#[bold]' + 'Я' * 200
+        for width in (80, 120, 160, 188):
+            row = status.panel_header(width, info, {}, [])
+            self.assertIn('##[bold]', row)
+            self.assertIn('Шина: empirika / Лендинг', row)
+            self.assertIn('БОЙ', row)
+            plain = re.sub(r'(?<!#)#\[[^]]+\]', '', row).replace('##', '#')
+            self.assertEqual(status.cell_width(plain), width)
+
+    def test_grouped_limits_are_explicit_and_fit(self):
+        import re
+
+        rates = {
+            'primary': {'window_minutes': 300, 'used_percent': 16, 'resets_at': 11520},
+            'secondary': {'window_minutes': 10080, 'used_percent': 18, 'resets_at': 547200},
+        }
+        with mock.patch.object(status.time, 'time', return_value=0):
+            for width in (80, 120, 188):
+                row = status.panel_limits(width, rates)
+                plain = re.sub(r'#\[[^]]+\]', '', row)
+                self.assertIn('сброс через 6 д 8 ч', plain)
+                self.assertIn('сброс через 3 ч 12 мин', plain)
+                self.assertEqual(status.cell_width(plain), width)
+
     def test_uses_environment_not_dotenv_and_reads_actual_scope(self):
         (self.project / '.env').write_text('EMPIRIKA_BASE_URL=https://localhost\n')
         self.listener('ours')

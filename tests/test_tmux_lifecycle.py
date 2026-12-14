@@ -118,7 +118,7 @@ while True:
 
     def test_agent_overview_has_own_status_row(self):
         self.module.configure_agent_status(TMUX, self.directory)
-        self.assertEqual(self.command('show-options', '-gv', 'status').stdout.strip(), '2')
+        self.assertEqual(self.command('show-options', '-gv', 'status').stdout.strip(), '5')
         row = self.command('show-options', '-gv', 'status-format[1]').stdout
         self.assertIn('--agents', row)
         self.assertIn(self.directory.name, row)
@@ -129,6 +129,29 @@ while True:
         status.update_agent_height(self.directory.name, 1, Path.home())
         self.assertEqual(self.command('show-options', '-gv', 'status').stdout.strip(), '2')
 
+
+    def test_click_background_opens_popup_without_sending_input_to_codex(self):
+        self.module.configure_background(TMUX, self.directory)
+        self.command('set', '-g', 'mouse', 'on')
+        self.command('set', '-g', 'status', '5')
+        fd = self.attach()
+        data = bytearray()
+
+        def read_until(text):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if select.select([fd], [], [], .1)[0]:
+                    data.extend(os.read(fd, 65536))
+                if text.encode() in data:
+                    return
+            self.fail(bytes(data).decode('utf-8', 'replace')[-6000:])
+
+        self.command('refresh-client', '-S')
+        read_until('В фоне')
+        os.write(fd, b'\x1b[<0;115;29M\x1b[<0;115;29m')
+        read_until('Процессы запуска')
+        os.write(fd, b'q')
+        self.assertTrue(self.alive())
 
     def test_wrapper_observes_window_close_signal(self):
         marker = self.directory / 'normal-close'

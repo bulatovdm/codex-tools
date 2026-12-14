@@ -85,6 +85,79 @@ class SessionUsageTests(unittest.TestCase):
         self.assertIn('Темп хода: —', row)
         self.assertIn('API Std ≈ $1.03', row)
 
+    def test_generation_is_timed_separately_and_requires_an_isolated_answer(self):
+        started = event('event_msg', {'type': 'task_started', 'turn_id': 'a'}, 100)
+        message = {
+            'type': 'item_completed',
+            'turn_id': 'a',
+            'item': {'type': 'AgentMessage', 'phase': 'final_answer'},
+            'started_at_ms': 116000,
+            'completed_at_ms': 120000,
+        }
+        response = {
+            'turn_id': 'a',
+            'usage': {'output_tokens': 200, 'reasoning_output_tokens': 0},
+            'turn_token_usage': {'input_tokens': 100, 'output_tokens': 400},
+        }
+        completed = event('event_msg', {'type': 'task_complete', 'turn_id': 'a'}, 121)
+        self.rollout.write_text(started + event('event_msg', message, 120))
+        self.assertIsNone(self.report()['turn_pace']['generation_tokens_per_second'])
+        with self.rollout.open('a') as output:
+            output.write(event('token_usage_record', response, 120) + completed)
+        pace = self.report()['turn_pace']
+        self.assertEqual(pace['generation_tokens_per_second'], 50)
+        self.assertEqual(pace['output_tokens_per_second'], 20)
+        row = self.status('--session', ROOT, '--agents', '--agent-row', '0', '--width', '80')
+        self.assertIn('Генерация ≈ 50,0 ток/с', row)
+        self.assertIn('20,0 ток/с с инструментами', row)
+        for changes, extra, counts in [
+            ({'turn_id': 'b'}, '', {}),
+            ({'started_at_ms': 120000}, '', {}),
+            ({'completed_at_ms': 121000}, '', {}),
+            ({}, event('response_item', {'type': 'custom_tool_call'}), {}),
+            ({}, '', {'reasoning_output_tokens': 110}),
+            ({}, '', {'output_tokens': 30}),
+        ]:
+            record = dict(response, usage={**response['usage'], **counts})
+            self.rollout.write_text(
+                started + extra + event('event_msg', {**message, **changes}, 120)
+                + event('token_usage_record', record, 120) + completed
+            )
+            self.assertIsNone(self.report()['turn_pace']['generation_tokens_per_second'])
+
+    def test_previous_text_speed_survives_short_answer_but_not_model_change(self):
+        message = {
+            'type': 'item_completed',
+            'turn_id': 'a',
+            'item': {'type': 'AgentMessage', 'phase': 'final_answer'},
+            'started_at_ms': 116000,
+            'completed_at_ms': 120000,
+        }
+        response = {
+            'turn_id': 'a',
+            'usage': {'output_tokens': 206, 'reasoning_output_tokens': 6},
+            'turn_token_usage': {'input_tokens': 100, 'output_tokens': 206},
+        }
+        self.rollout.write_text(
+            metadata('gpt-6.3-astra')
+            + event('event_msg', {'type': 'task_started', 'turn_id': 'a'}, 100)
+            + event('response_item', {'type': 'reasoning'}, 115)
+            + event('event_msg', message, 120)
+            + event('token_usage_record', response, 120)
+            + event('event_msg', {'type': 'task_complete', 'turn_id': 'a'}, 121)
+        )
+        self.assertEqual(self.report()['turn_pace']['generation_tokens_per_second'], 50)
+        with self.rollout.open('a') as output:
+            output.write(event('event_msg', {'type': 'task_started', 'turn_id': 'b'}, 122))
+            output.write(event('event_msg', {'type': 'task_complete', 'turn_id': 'b'}, 123))
+        pace = self.report()['turn_pace']
+        self.assertIsNone(pace['generation_tokens_per_second'])
+        self.assertEqual(pace['last_generation_tokens_per_second'], 50)
+        self.assertIn('50,0 ток/с (пред.)', self.status('--session', ROOT, '--usage'))
+        with self.rollout.open('a') as output:
+            output.write(event('turn_context', {'model': 'gpt-6.2-astra'}))
+        self.assertNotIn('last_generation_tokens_per_second', self.report()['turn_pace'])
+
     def test_resume_skips_inherited_fork_totals_and_finishes_partial_append(self):
         first = usage((100, 25, 0, 50), (100100, 25025, 0, 10050))
         second = usage((200, 100, 0, 25), (100300, 25125, 0, 10075))
@@ -148,6 +221,7 @@ class SessionUsageTests(unittest.TestCase):
         self.assertEqual(report['output_tokens'], 1300)
         self.assertEqual(report['turn_pace'], {
             'tier': 'Fast', 'state': 'completed', 'output_tokens_per_second': 30,
+            'generation_tokens_per_second': None,
         })
         row = self.status(*args, '--agents', '--agent-row', '0')
         self.assertIn('Прошлый ход (Fast): 30,0 ток/с с инструментами', row)
@@ -169,6 +243,7 @@ class SessionUsageTests(unittest.TestCase):
         self.assertEqual(report['output_tokens'], 1800)
         self.assertEqual(report['turn_pace'], {
             'tier': 'Ultrafast', 'state': 'completed', 'output_tokens_per_second': 50,
+            'generation_tokens_per_second': None,
         })
 
 

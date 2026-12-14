@@ -2,6 +2,7 @@
 import argparse
 import contextlib
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -319,7 +320,17 @@ def pace_label(pace):
         rate = '—'
     return label + (f' ({mode})' if mode else '') + ': ' + rate
 
-def usage_label(value, compact=False):
+def generation_label(pace):
+    sample = pace.get('generation_tokens_per_second')
+    if sample is None:
+        sample = pace.get('last_generation_tokens_per_second')
+        if sample is None:
+            return '—'
+        return f'≈ {sample:.1f} ток/с (пред.)'.replace('.', ',', 1)
+    return f'≈ {sample:.1f} ток/с'.replace('.', ',')
+
+
+def usage_label(value, compact=False, width=None):
     if value is None:
         return 'Токены: нет данных'
     if value.get('pending'):
@@ -343,9 +354,200 @@ def usage_label(value, compact=False):
         cost = 'API Std < $0.01' if 0 < usd < .01 else f'API Std ≈ ${usd:,.2f}'
     if usd is not None and (value['missing_rollouts'] or value['api_priced_tokens'] < total):
         cost += ' (часть)'
+    pace = value.get('turn_pace') or {}
+    estimate = generation_label(pace)
+    speeds = f'Генерация {estimate} · {pace_label(pace)}'
     if compact:
-        return f'{pace_label(value.get("turn_pace"))} · Токены: {tokens} · {cost}'
-    return f'Токены: {tokens} · темп сессии: {rate} · {cost}'
+        if pace.get('state') == 'idle':
+            speeds = pace_label(pace)
+        full = f'{speeds} · Токены: {tokens} · {cost}'
+        if width is None or cell_width(full) + 2 <= width:
+            return full
+        if cell_width(speeds) + 2 > width:
+            speed = pace.get('output_tokens_per_second')
+            short = f'{speed:.1f}'.replace('.', ',') if speed is not None else '—'
+            speeds = f'Текст {estimate} · Ход {short} ток/с'
+        for part in ('Токены: ' + tokens.split(' ')[0], cost):
+            if cell_width(speeds + ' · ' + part) + 2 <= width:
+                speeds += ' · ' + part
+        return speeds
+    return f'{speeds} · Токены: {tokens} · темп сессии: {rate} · {cost}'
+
+def agent_key(native):
+    # A tmux user range is limited to 15 bytes. Resolve it against this family at click time.
+    return 'a' + hashlib.blake2s(native.encode(), digest_size=7).hexdigest()
+
+
+def panel_line(width, label, parts, right=()):
+    """Bound and escape data before inserting trusted tmux styles."""
+    width = max(8, min(width, 1000))
+    bg = 234 if label else 235
+    left = [(248, '  ' + (label.ljust(11) if label else ''))] + parts
+
+    def draw(items, budget):
+        output = ''
+        used = 0
+        for color, value, *target in items:
+            text = clean(value)
+            clipped = cell_width(text) > budget - used
+            if clipped:
+                while text and cell_width(text) + 1 > budget - used:
+                    text = text[:-1]
+                text += '…' if used < budget else ''
+            weight = 'bold' if color in (215, 210) or (not label and color == 255) else 'nobold'
+            output += f'#[bg=colour{bg},fg=colour{color},{weight}]'
+            if target and not clipped:
+                output += f'#[range=user|{agent_key(target[0])}]'
+            output += text.replace('#', '##')
+            if target and not clipped:
+                output += '#[norange]'
+            used += cell_width(text)
+            if clipped:
+                break
+        return output, used
+
+    tail, size = draw(right, max(0, width - (24 if label else 18)))
+    body, used = draw(left, width - size - (4 if size else 2))
+    gap = ' ' * max(0, width - used - size - 2)
+    return body + gap + tail + '#[nobold]  '
+
+
+def panel_header(width, info, options, overview):
+    fields = options.get('fields', FIELDS)
+    data = {key: info[key] for key in FIELDS if key in fields and info.get(key)}
+    parts = [(255, data.get('project', ''))]
+    if data.get('session_name'):
+        parts.append((250, ('  /  ' if parts[0][1] else '') + data['session_name']))
+    if isinstance(overview, list):
+        agents = [(name, style) for name, style in overview if isinstance(style, AgentStyle)]
+        if len(agents) > 1:
+            for index, (name, style) in enumerate(agents):
+                if not index:
+                    name = 'Основной'
+                else:
+                    name = name.removeprefix('▶ ').rsplit(' — ', 1)[0]
+                if style == 'selected':
+                    name = '▶ ' + name
+                if style.running:
+                    name += ' ●'
+                elif index:
+                    state = agents[index][0].rsplit(' — ', 1)[-1]
+                    mark = {'закрыт': '×', 'готов': '✓', 'ошибка': '!', 'прерван': '■'}.get(state, '?')
+                    name += ' ' + mark
+                color = 117 if style in ('selected', 'working') else 246 if style == 'closed' else 252
+                parts.append((250, '   '))
+                parts.append((color, name, style.native))
+    right = []
+    stand = data.get('environment')
+    if stand:
+        right.append((215 if stand == 'бой' else 117, stand.upper() + '  '))
+    if data.get('address'):
+        right.append((250, data['address'] + '   '))
+    listener = data.get('listener')
+    if listener == 'слушатель шины жив':
+        right.append((151, '● Шина: ' + data.get('scope', 'активна').replace(' · ', ' / ')))
+    elif listener:
+        right.append((210, '● Шина отключена' if listener == 'слушателя шины нет' else listener))
+    elif data.get('scope'):
+        right.append((151, data['scope']))
+    browser = data.get('browser')
+    if browser and (not right or width >= 120):
+        ok = browser == 'браузер: CLI проверен'
+        right.append((151 if ok else 210, ('    ' if right else '') + ('✓ браузер' if ok else browser)))
+    return panel_line(width, '', parts, right)
+
+
+def panel_usage_line(width, usage, row):
+    title = 'Скорость' if row == 0 else 'Токены'
+    if not usage or usage.get('pending'):
+        return panel_line(width, title, [(250, 'читаю историю…' if usage else 'нет данных')])
+    if row == 0:
+        pace = usage.get('turn_pace') or {}
+        speed = pace.get('output_tokens_per_second')
+        estimate = generation_label(pace)
+        rate = f'{speed:.1f} ток/с'.replace('.', ',') if speed is not None else '—'
+        parts = [
+            (249, 'Генерация '),
+            (117, estimate),
+            (249, '    Ход с инструментами ' if width >= 95 else '   Ход '),
+            (255, rate),
+        ]
+        return panel_line(width, title, parts, [(248, pace.get('tier') or '')] if width >= 76 else [])
+
+    def short(count):
+        if width < 90:
+            return compact_tokens(count)
+        for unit, name in [(10**9, 'млрд'), (10**6, 'млн'), (1000, 'тыс.')]:
+            if count >= unit:
+                number = f'{count / unit:.2f}'.rstrip('0').rstrip('.')
+                return number.replace('.', ',') + ' ' + name
+        return str(count)
+
+    total = ('≥' if usage['missing_rollouts'] else '') + short(usage['total_tokens'])
+    parts = [(255, total)]
+    for name, key in [('вход', 'input_tokens'), ('кэш', 'cached_input_tokens'), ('выход', 'output_tokens')]:
+        parts.extend([(248, '    ' + name + '  '), (253, short(usage[key]))])
+    cost = usage['api_standard_usd']
+    right = []
+    if cost is not None and width >= 110:
+        price = '< $0.01' if 0 < cost < .01 else f'≈ ${cost:,.2f}'
+        partial = usage['missing_rollouts'] or usage['api_priced_tokens'] < usage['total_tokens']
+        right.append((248, 'API Std ' + price + (' (часть)' if partial else '')))
+    return panel_line(width, title, parts, right)
+
+
+def panel_duration(seconds):
+    if seconds is None:
+        return 'пауза'
+    if seconds < 60:
+        return '< 1 мин'
+    hours, minutes = divmod(int(seconds) // 60, 60)
+    return (f'{hours} ч ' if hours else '') + f'{minutes} мин'
+
+
+def panel_time(width, work):
+    if not work:
+        return panel_line(width, 'Время', [(250, 'история недоступна')])
+    parts = [(255, panel_duration(work['total_seconds']))]
+    if work['live']:
+        parts.extend([
+            (248, '    запуск  ' if width >= 70 else '  запуск '),
+            (253, panel_duration(work['run_seconds'])),
+            (248, '    ход  ' if width >= 70 else '  ход '),
+            (253, panel_duration(work['current_seconds'])),
+        ])
+    if work['task_seconds'] is not None:
+        parts.extend([(248, '    задача  '), (253, panel_duration(work['task_seconds']))])
+    return panel_line(width, 'Время', parts)
+
+
+def panel_limits(width, rates):
+    parts = []
+    now = time.time()
+    for key in ('secondary', 'primary'):
+        rate = rates.get(key)
+        if not isinstance(rate, dict):
+            continue
+        minutes = rate.get('window_minutes')
+        used = rate.get('used_percent')
+        if not isinstance(minutes, int) or not isinstance(used, (int, float)):
+            continue
+        title = {10080: 'Неделя', 300: '5 ч'}.get(minutes, f'{minutes} мин')
+        compact = width < 110
+        gap = '   ' if compact else '        '
+        parts.append((249, (gap if parts else '') + title + (' ' if compact else '  ')))
+        reset = rate.get('resets_at')
+        if isinstance(reset, (int, float)) and reset > 0 and reset <= now:
+            parts.append((250, 'ожидает данных'))
+            continue
+        left = round(max(0, min(100, 100 - used)))
+        parts.append((117 if left > 10 else 210, ('' if compact else 'осталось ') + f'{left}%'))
+        if isinstance(reset, (int, float)) and math.isfinite(reset) and reset > now:
+            days, remainder = divmod(math.ceil((reset - now) / 60), 1440)
+            duration = f'{days} д {remainder // 60} ч' if days else panel_duration(remainder * 60)
+            parts.append((250, ('  ' if compact else '    ') + 'сброс через ' + duration))
+    return panel_line(width, 'Лимиты', parts or [(248, 'нет данных')])
+
 
 def quota_metrics(text, rates, now):
     parts = [text] if text else []
@@ -379,7 +581,7 @@ def quota_metrics(text, rates, now):
         parts.append(label + ': ' + value)
     return ' · '.join(parts)
 
-def session_metrics(session, environment, home, run=None):
+def session_metrics(session, environment, home, run=None, *, limits_only=False):
     """Use only persisted token metadata; never infer current quota after a reset."""
     cache = None
     now = time.time()
@@ -403,6 +605,8 @@ def session_metrics(session, environment, home, run=None):
                     try:
                         saved = json.loads(cache.read_text())
                         if saved.get('format') == 5 and saved.get('session') == session and saved.get('revision') == revision:
+                            if limits_only:
+                                return saved.get('rates', {})
                             return quota_metrics(saved.get('text', ''), saved.get('rates', {}), now)
                     except (OSError, ValueError, TypeError, AttributeError):
                         pass
@@ -448,7 +652,7 @@ def session_metrics(session, environment, home, run=None):
             os.replace(temporary, cache)
         except OSError:
             temporary.unlink(missing_ok=True)
-    return quota_metrics(text, rates, now)
+    return rates if limits_only else quota_metrics(text, rates, now)
 
 def agent_rows(overview, width, tmux=False, max_rows=4):
     """Wrap whole entries where possible; keep trusted styles apart from names."""
@@ -679,6 +883,7 @@ def main():
     parser.add_argument('--run')
     parser.add_argument('--json', action='store_true')
     parser.add_argument('--tmux', action='store_true')
+    parser.add_argument('--grouped', action='store_true')
     parser.add_argument('--agents', action='store_true')
     parser.add_argument('--agent-row', type=int)
     parser.add_argument('--width', type=int, default=120)
@@ -689,7 +894,7 @@ def main():
     home = pathlib.Path.home()
     environment = dict(os.environ)
     live_since = None
-    panel_usage = args.agents and args.agent_row == 0
+    panel_usage = args.agents and (args.agent_row == 0 or (args.grouped and args.agent_row == 1))
     if args.run:
         args.session = ''
         if not re.fullmatch(r'[a-f0-9]{32}', args.run):
@@ -697,7 +902,12 @@ def main():
         state = home / '.local/share/codex-tools/runs' / args.run
         launch = json.loads((state / 'launch.json').read_text())
         live_since = (state / 'launch.json').stat().st_mtime
-        if args.work_time or args.usage or panel_usage or (args.agents and args.agent_row == 2):
+        if (
+            args.work_time
+            or args.usage
+            or (panel_usage and args.agent_row == 0)
+            or (args.agents and args.agent_row == 2)
+        ):
             installed_tmux = home / '.local/share/codex-tools/tmux/bin/tmux'
             tmux = str(installed_tmux) if installed_tmux.is_file() else shutil.which('tmux')
             try:
@@ -722,6 +932,26 @@ def main():
         return
     if args.reset_task:
         raise ValueError('--reset-task requires --work-time')
+    if args.grouped and not panel_usage:
+        if args.agent_row == 2:
+            work = session_work_time(args.session, environment, home, live_since)
+            print(panel_time(args.width, work))
+            return
+        selected = visible_agent(args.run, home) if args.run else None
+        overview = agent_overview(args.session, environment, home, structured=True, selected=selected)
+        if args.agent_row == 3:
+            native = args.session
+            if isinstance(overview, list):
+                for _, style in overview:
+                    if isinstance(style, AgentStyle) and style == 'selected':
+                        native = style.native
+                        break
+            rates = session_metrics(native, environment, home, args.run, limits_only=True)
+            print(panel_limits(args.width, rates or {}))
+        else:
+            info = collect(args.cwd, args.session, environment, home)
+            print(panel_header(args.width, info, options, overview))
+        return
     if args.usage or panel_usage:
         from session_usage import session_token_usage
 
@@ -736,6 +966,9 @@ def main():
             value = session_token_usage(
                 family[1], directory, home, budget=budget, pace_thread=pace_thread, live_since=live_since,
             )
+        if args.grouped:
+            print(panel_usage_line(args.width, value, args.agent_row))
+            return
         if args.usage and value is not None and not value.get('pending'):
             work = session_work_time(args.session, environment, home, live_since, family=family)
             seconds = work['total_seconds'] if work else 0
@@ -747,7 +980,7 @@ def main():
         if args.usage:
             print(json.dumps(value, ensure_ascii=False) if args.json else usage_label(value))
         else:
-            label = usage_label(value, compact=True) if args.session else ''
+            label = usage_label(value, compact=True, width=args.width) if args.session else ''
             rows = agent_panel_rows('', args.width, args.tmux, usage=label)
             if args.tmux and args.run:
                 update_agent_height(args.run, len(rows), home)
