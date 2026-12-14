@@ -323,6 +323,9 @@ def pace_label(pace):
 def generation_label(pace):
     sample = pace.get('generation_tokens_per_second')
     if sample is None:
+        steps = pace.get('step_generation_tokens_per_second')
+        if steps is not None:
+            return f'≈ {steps:.1f} ток/с (шаги)'.replace('.', ',')
         sample = pace.get('last_generation_tokens_per_second')
         if sample is None:
             return '—'

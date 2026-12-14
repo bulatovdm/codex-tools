@@ -63,6 +63,21 @@ class SessionUsageTests(unittest.TestCase):
     def report(self, session=ROOT):
         return json.loads(self.status('--session', session, '--usage', '--json'))
 
+    def live_run(self, started):
+        run = 'a' * 32
+        installed = self.home / '.local/share/codex-tools'
+        state = installed / 'runs' / run
+        state.mkdir(parents=True)
+        launch = state / 'launch.json'
+        launch.write_text(json.dumps({'cwd': str(self.home), 'environment': {}}))
+        os.utime(launch, (started - 1, started - 1))
+        (state / 'session.json').write_text(json.dumps({'session_id': ROOT}))
+        tmux = installed / 'tmux/bin/tmux'
+        tmux.parent.mkdir(parents=True)
+        tmux.write_text('#!/bin/sh\ncase "$*" in *list-panes*) echo 0 ;; esac\n')
+        tmux.chmod(0o700)
+        return run
+
     def test_family_uses_request_model_cache_and_long_context_rates(self):
         first = usage((4000, 2000, 1000, 200))
         second = usage((300000, 250000, 0, 400), (304000, 252000, 1000, 600))
@@ -125,6 +140,55 @@ class SessionUsageTests(unittest.TestCase):
             )
             self.assertIsNone(self.report()['turn_pace']['generation_tokens_per_second'])
 
+    def test_step_speed_updates_during_tools_and_yields_to_final_text(self):
+        run = self.live_run(100)
+
+        def item(start, end, phase=None):
+            content = {'type': 'AgentMessage', 'phase': phase} if phase else {'type': 'Reasoning'}
+            payload = {
+                'type': 'item_completed',
+                'turn_id': 'a',
+                'item': content,
+                'started_at_ms': start * 1000,
+                'completed_at_ms': end * 1000,
+            }
+            return event('event_msg', payload, end)
+
+        def response(at, output, reasoning, total):
+            payload = {
+                'turn_id': 'a',
+                'usage': {'output_tokens': output, 'reasoning_output_tokens': reasoning},
+                'turn_token_usage': {'input_tokens': 100, 'output_tokens': total},
+            }
+            return event('token_usage_record', payload, at)
+
+        def append(records):
+            with self.rollout.open('a') as stream:
+                stream.write(records)
+            return self.status('--run', run, '--grouped', '--agents', '--agent-row', '0')
+
+        append(
+            metadata('gpt-6.3-astra')
+            + event('event_msg', {'type': 'task_started', 'turn_id': 'a'}, 100)
+            + item(102, 103, 'commentary')
+        )
+        row = append(event('response_item', {'type': 'custom_tool_call'}, 105) + response(105, 120, 0, 120))
+        self.assertIn('≈ 40,0 ток/с (шаги)', row)
+        # 60 seconds of tool execution must not dilute the speed estimate.
+        row = append(
+            usage((100, 0, 0, 120), at=165)
+            + item(167, 170)
+            + event('response_item', {'type': 'function_call'}, 172)
+            + response(172, 150, 30, 270)
+        )
+        self.assertIn('≈ 48,0 ток/с (шаги)', row)
+        # Without a known start, do not mix the whole request duration into the average.
+        row = append(event('response_item', {'type': 'function_call'}, 180) + response(180, 400, 0, 670))
+        self.assertIn('≈ 48,0 ток/с (шаги)', row)
+        row = append(item(182, 185, 'final_answer') + response(185, 150, 0, 820))
+        self.assertIn('≈ 50,0 ток/с', row)
+        self.assertNotIn('(шаги)', row)
+
     def test_previous_text_speed_survives_short_answer_but_not_model_change(self):
         message = {
             'type': 'item_completed',
@@ -180,18 +244,7 @@ class SessionUsageTests(unittest.TestCase):
     def test_pace_resets_on_switch_excludes_inflight_batch_and_freezes_at_completion(self):
         now = int(time.time())
         started = now - 120
-        run = 'a' * 32
-        installed = self.home / '.local/share/codex-tools'
-        state = installed / 'runs' / run
-        state.mkdir(parents=True)
-        launch = state / 'launch.json'
-        launch.write_text(json.dumps({'cwd': str(self.home), 'environment': {}}))
-        os.utime(launch, (started - 1, started - 1))
-        (state / 'session.json').write_text(json.dumps({'session_id': ROOT}))
-        tmux = installed / 'tmux/bin/tmux'
-        tmux.parent.mkdir(parents=True)
-        tmux.write_text('#!/bin/sh\ncase "$*" in *list-panes*) echo 0 ;; esac\n')
-        tmux.chmod(0o700)
+        run = self.live_run(started)
 
         def lifecycle(kind, seconds, **payload):
             return event('event_msg', {'type': kind, **payload}, started + seconds)
