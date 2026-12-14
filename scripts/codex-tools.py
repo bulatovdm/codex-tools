@@ -209,9 +209,21 @@ def run_status(tmux, run):
     directory = run['directory']
     prefix = [tmux, '-L', 'codex-tools-' + directory.name, '-f', '/dev/null']
     try:
-        result = subprocess.run([*prefix, 'list-panes', '-t', 'codex', '-F',
-                                 '#{session_attached}\t#{pane_dead}\t#{pane_start_command}'],
-                                capture_output=True, text=True, timeout=1.5)
+        result = subprocess.run(
+            [
+                *prefix,
+                'list-panes',
+                '-t',
+                'codex',
+                '-f',
+                '#{!=:#{pane_modal_flag},1}',
+                '-F',
+                '#{session_attached}\t#{pane_dead}\t#{pane_start_command}',
+            ],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
         lines = result.stdout.splitlines()
         if result.returncode != 0 or len(lines) != 1:
             return None
@@ -464,6 +476,37 @@ def configure_lifecycle(tmux, directory):
                     'destroy-unattached', 'off', '\\;', 'detach-client'], check=True)
 
 
+def popup_command(prefix, command, width, height):
+    support = subprocess.run([*prefix, 'list-commands', 'new-pane'], capture_output=True, text=True)
+    flags = None if support.returncode else re.search(r'new-pane .*?\[-([A-Za-z]+)\]', support.stdout or '')
+    if not flags or not set('OCDK') <= set(flags[1]):
+        return ['display-popup', '-E', '-w', f'{width}%', '-h', f'{height}%', command]
+    return [
+        'new-pane',
+        '-OCDK',
+        '-x',
+        f'{width}%',
+        '-y',
+        f'{height}%',
+        '-X',
+        f'{(100 - width) // 2}%',
+        '-Y',
+        f'{(100 - height) // 2}%',
+        command,
+    ]
+
+
+def bind_status_click(prefix, key, action=None):
+    # Modal panes handle clicks in the terminal area. The status bar has
+    # separate mouse bindings, so consume the first click there as well.
+    ours = '#{||:#{m:*agent_popup.py*,#{pane_start_command}},#{m:*background.py*,#{pane_start_command}}}'
+    guard = '#{&&:#{pane_modal_flag},' + ours + '}'
+    binding = ['bind-key', '-n', key, 'if-shell', '-F', guard, 'send-keys q']
+    if action:
+        binding.append(shlex.join(action))
+    subprocess.run([*prefix, *binding], check=True)
+
+
 def configure_background(tmux, directory):
     prefix = [tmux, '-L', 'codex-tools-' + directory.name, '-f', '/dev/null']
     result = subprocess.run(
@@ -475,16 +518,8 @@ def configure_background(tmux, directory):
     if result.returncode or not pane_pid.isdigit():
         return
     script = ['/usr/bin/python3', str(ROOT / 'background.py'), str(int(pane_pid))]
-    popup = [
-        'display-popup',
-        '-E',
-        '-w',
-        '90%',
-        '-h',
-        '70%',
-        shlex.join([*script, '--popup']),
-    ]
-    subprocess.run([*prefix, 'bind-key', '-n', 'MouseDown1StatusLeft', *popup], check=True)
+    popup = popup_command(prefix, shlex.join([*script, '--popup']), 90, 70)
+    bind_status_click(prefix, 'MouseDown1StatusLeft', popup)
     subprocess.run([*prefix, 'bind-key', 'B', *popup], check=True)
     count = shlex.join(script)
     button = f'#[align=right,range=left,bg=colour237,fg=colour117,bold] В фоне: #({count}) ▸ #[norange,nobold]'
@@ -508,6 +543,20 @@ def panel_command(directory, index, width='#{client_width}'):
     return '#(' + shlex.join(args) + ')'
 
 
+def configure_agent_popup(tmux, directory):
+    prefix = [tmux, '-L', 'codex-tools-' + directory.name, '-f', '/dev/null']
+    command = shlex.join([
+        '/usr/bin/python3',
+        str(ROOT / 'agent_popup.py'),
+        tmux,
+        directory.name,
+    ])
+    popup = popup_command(prefix, command, 85, 75)
+    bind_status_click(prefix, 'MouseDown1StatusRight', popup)
+    if popup[0] == 'new-pane':
+        bind_status_click(prefix, 'MouseDown1StatusDefault')
+
+
 def configure_agent_clicks(tmux, directory):
     prefix = [tmux, '-L', 'codex-tools-' + directory.name, '-f', '/dev/null']
     command = shlex.join([
@@ -518,16 +567,13 @@ def configure_agent_clicks(tmux, directory):
     ])
     # Only the fixed-width range ID reaches the helper, never the displayed nickname.
     binding = [
-        'bind-key',
-        '-n',
-        'MouseDown1Status',
         'if-shell',
         '-F',
         '#{m:a??????????????,#{mouse_status_range}}',
         'run-shell -b ' + shlex.quote(command + ' #{q:mouse_status_range}'),
         'switch-client -t =',
     ]
-    subprocess.run([*prefix, *binding], check=True)
+    bind_status_click(prefix, 'MouseDown1Status', binding)
 
 
 def configure_agent_status(tmux, directory):
@@ -539,6 +585,7 @@ def configure_agent_status(tmux, directory):
         subprocess.run([*prefix, 'set-option', '-g', option, command], check=True)
     configure_background(tmux, directory)
     configure_agent_clicks(tmux, directory)
+    configure_agent_popup(tmux, directory)
     subprocess.run([*prefix, 'set-option', '-g', 'status', '5'], check=True)
 
 

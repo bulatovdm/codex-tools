@@ -153,6 +153,41 @@ while True:
         os.write(fd, b'q')
         self.assertTrue(self.alive())
 
+    def test_click_outside_closes_both_modals_and_preserves_input(self):
+        if self.module.popup_command(self.prefix, 'true', 85, 75)[0] != 'new-pane':
+            self.skipTest('tmux lacks modal panes')
+        self.module.configure_background(TMUX, self.directory)
+        self.module.configure_agent_popup(TMUX, self.directory)
+        self.command('set', '-g', 'mouse', 'on')
+        self.command('set', '-g', 'status', '5')
+        self.command('set', '-g', 'status-format[0]', '#[range=right]Agents#[norange]')
+        fd = self.attach()
+
+        def click(x, y):
+            os.write(fd, f'\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m'.encode())
+
+        def modal():
+            return self.command('display-message', '-p', '#{window_modal_pane}').stdout.strip()
+
+        def draft():
+            return self.command('capture-pane', '-p', '-t', 'codex').stdout.strip()
+
+        os.write(fd, b'draft')
+        self.wait_for(lambda: draft() == 'draft')
+        for button, outside in [
+            ((115, 29), (2, 2)),
+            ((3, 26), (2, 2)),
+            ((115, 29), (3, 26)),
+            ((3, 26), (115, 29)),
+            ((3, 26), (4, 30)),
+        ]:
+            click(*button)
+            self.wait_for(modal)
+            click(*outside)
+            self.wait_for(lambda: not modal())
+            self.assertEqual(draft(), 'draft')
+            self.assertTrue(self.alive())
+
     def test_wrapper_observes_window_close_signal(self):
         marker = self.directory / 'normal-close'
         pid, fd = pty.fork()

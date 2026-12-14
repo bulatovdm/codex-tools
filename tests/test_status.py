@@ -163,11 +163,55 @@ class StatusTests(unittest.TestCase):
         escaped = ''.join(status.agent_rows([('#[bg=red]', False)], 80, tmux=True))
         self.assertIn('##[bg=red]', escaped)
 
+    def test_header_counts_all_working_agents_even_when_names_do_not_fit(self):
+        agents = [('Основной', status.AgentStyle('main', 'main'))]
+        for index in range(10):
+            agents.append((f'Agent{index} — работает', status.AgentStyle('working', str(index), True)))
+        agents.append(('Unknown — статус неизвестен', status.AgentStyle('', 'other')))
+        row = status.panel_header(80, {'project': 'project', 'session_name': 'x' * 200}, {}, agents)
+        self.assertIn('#[range=right]В работе: 10', row)
+        self.assertEqual(row.count('#[range=right]'), 2)
+        self.assertIn('▸#[norange]', row)
+        self.assertIn('неизвестно: 1', row)
+        self.assertIn('Agent0 ●', row)
+        self.assertIn('   +', row)
+
+    def test_header_shows_fresh_completions_first_and_keeps_selected_thread(self):
+        directory = self.root / '.codex'
+        directory.mkdir()
+        with sqlite3.connect(directory / 'state_5.sqlite') as db:
+            db.execute('CREATE TABLE threads (id TEXT, name TEXT, agent_nickname TEXT)')
+            db.execute('CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT, status TEXT)')
+            db.executemany('INSERT INTO threads VALUES (?,?,?)', [
+                ('main', 'Main', None),
+                ('a', 'task', 'Old'),
+                ('b', 'task', 'Recent'),
+            ])
+            db.executemany('INSERT INTO thread_spawn_edges VALUES (?,?,?)', [
+                ('main', 'a', 'open'),
+                ('main', 'b', 'open'),
+            ])
+        now = int(status.time.time())
+        with sqlite3.connect(directory / 'thread_history_1.sqlite') as db:
+            db.execute('CREATE TABLE thread_turns (thread_id TEXT, status TEXT, started_at INTEGER, completed_at INTEGER)')
+            db.executemany('INSERT INTO thread_turns VALUES (?,?,?,?)', [
+                ('a', 'completed', now - 240, now - 180),
+                ('b', 'completed', now - 60, now),
+            ])
+        overview = status.agent_overview('main', {}, self.root, structured=True, selected='main')
+        row = status.panel_header(168, {'project': 'test'}, {}, overview)
+        self.assertIn('#[range=right]Субагенты в работе: 0 ▸#[norange]', row)
+        self.assertIn('▶ Основной', row)
+        self.assertLess(row.index('Recent ✓'), row.index('Old ✓'))
+        self.assertIn(status.time.strftime('%H:%M', status.time.localtime(now)), row)
+
     def test_current_thread_is_read_only_from_last_native_footer(self):
         native = '01a1ca26-c037-78e3-b5fd-e84a1864161e'
         self.assertEqual(status.footer_thread_id('text\n  ' + native + ' · model\n'), native)
         self.assertIsNone(status.footer_thread_id(native + '\n› input\nmodel · context'))
         self.assertIsNone(status.footer_thread_id('› ' + native))
+        wrapped = 'model · Context 76% left\n  · ' + native + ' · Main [default]\n  ← for agents'
+        self.assertEqual(status.footer_thread_id(wrapped), native)
         self.assertEqual(status.footer_thread_id('  model · Context 47% left · ' + native + '\n  ← for agents'), native)
         partial = '01a1bfd0-20fa-7fa0-…'
         self.assertEqual(status.footer_thread_id('  model · Context 47% left · 475K window · ' + partial), partial)

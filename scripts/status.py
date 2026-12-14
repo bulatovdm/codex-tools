@@ -78,16 +78,22 @@ def session_name(session, environment, home):
     return name
 
 class AgentStyle(str):
-    def __new__(cls, value, native, running=False):
+    def __new__(cls, value, native, running=False, finished=None):
         item = super().__new__(cls, value)
         item.native = native
         item.running = running
+        item.finished = finished
         return item
 
 def latest_agent_status(rollout, fallback, recorded_at=0):
+    return agent_activity(rollout, fallback, recorded_at)[0]
+
+
+def agent_activity(rollout, fallback, recorded_at=0, completed_at=None):
     """Read lifecycle metadata that may reach the rollout before the history index."""
+    previous = (fallback, completed_at if fallback == 'completed' else None)
     if not rollout:
-        return fallback
+        return previous
     states = {'task_started': 'inProgress', 'task_complete': 'completed',
               'turn_aborted': 'interrupted', 'task_failed': 'failed'}
     try:
@@ -105,12 +111,15 @@ def latest_agent_status(rollout, fallback, recorded_at=0):
                 # History timestamps have second precision. A recorded terminal
                 # state wins ties against an earlier start within that second.
                 boundary = recorded_at + (1 if fallback in ('completed', 'interrupted', 'failed') else 0)
-                return states[payload['type']] if at >= boundary else fallback
+                if at < boundary:
+                    return previous
+                status = states[payload['type']]
+                return status, at if status == 'completed' else None
             except (ValueError, KeyError, TypeError, AttributeError):
                 continue
     except (OSError, ValueError):
         pass
-    return fallback
+    return previous
 
 def agent_overview(session, environment, home, structured=False, selected=None, show_selection=False):
     """Read only explicit spawn edges and persisted turn states, never messages."""
@@ -159,6 +168,7 @@ def agent_overview(session, environment, home, structured=False, selected=None, 
         except sqlite3.Error:
             pass
         active = []
+        finished = {}
         closed = 0
         states = {'inProgress': 'работает', 'completed': 'готов', 'failed': 'ошибка', 'interrupted': 'прерван'}
         for native, nickname, title, edge, rollout in children:
@@ -168,6 +178,7 @@ def agent_overview(session, environment, home, structured=False, selected=None, 
                 continue
             status = None
             recorded_at = 0
+            completed_at = None
             if history is not None:
                 try:
                     has_times = {'started_at', 'completed_at'} <= turn_columns
@@ -177,17 +188,31 @@ def agent_overview(session, environment, home, structured=False, selected=None, 
                     status = row[0] if row else None
                     if row and has_times:
                         recorded_at = row[2] or row[1] or 0
+                        completed_at = row[2]
                 except sqlite3.Error:
                     pass
-            status = latest_agent_status(rollout, status, recorded_at)
+            status, finished[native] = agent_activity(rollout, status, recorded_at, completed_at)
             active.append((states.get(status, 'статус неизвестен'), nickname or title or 'Без названия', native))
-        # Keep creation order within each group, but never truncate working
-        # agents behind old completed or closed threads.
-        active.sort(key=lambda item: 0 if item[0] == 'работает' else 2 if item[0] == 'закрыт' else 1)
+        # Working agents stay first. Group finished batches by recency.
+        def priority(agent):
+            state, _, native = agent
+            if state == 'работает':
+                return 0, 0
+            if state == 'закрыт':
+                return 3, 0
+            if state != 'готов':
+                return 1, 0
+            return 2, -(finished.get(native) or 0)
+
+        active.sort(key=priority)
         parts = [main_part] + navigation
-        parts.extend((('▶ ' if selected == native else '') + name + ' — ' + state,
-                      AgentStyle('selected' if selected == native else 'working' if state == 'работает' else 'closed' if state == 'закрыт' else '', native,
-                                 running=state == 'работает')) for state, name, native in active)
+        for state, name, native in active:
+            style = {'работает': 'working', 'закрыт': 'closed'}.get(state, '')
+            if selected == native:
+                name = '▶ ' + name
+                style = 'selected'
+            marker = AgentStyle(style, native, running=state == 'работает', finished=finished.get(native))
+            parts.append((name + ' — ' + state, marker))
         if show_selection and selected not in {root, *(native for _, _, native in active)}:
             parts.insert(1, ('Выбранный: неизвестен; /statusline → thread-id', False))
         if closed:
@@ -400,7 +425,8 @@ def panel_line(width, label, parts, right=()):
             weight = 'bold' if color in (215, 210) or (not label and color == 255) else 'nobold'
             output += f'#[bg=colour{bg},fg=colour{color},{weight}]'
             if target and not clipped:
-                output += f'#[range=user|{agent_key(target[0])}]'
+                area = 'right' if target[0] is None else 'user|' + agent_key(target[0])
+                output += f'#[range={area}]'
             output += text.replace('#', '##')
             if target and not clipped:
                 output += '#[norange]'
@@ -421,25 +447,9 @@ def panel_header(width, info, options, overview):
     parts = [(255, data.get('project', ''))]
     if data.get('session_name'):
         parts.append((250, ('  /  ' if parts[0][1] else '') + data['session_name']))
+    agents = []
     if isinstance(overview, list):
         agents = [(name, style) for name, style in overview if isinstance(style, AgentStyle)]
-        if len(agents) > 1:
-            for index, (name, style) in enumerate(agents):
-                if not index:
-                    name = 'Основной'
-                else:
-                    name = name.removeprefix('▶ ').rsplit(' — ', 1)[0]
-                if style == 'selected':
-                    name = '▶ ' + name
-                if style.running:
-                    name += ' ●'
-                elif index:
-                    state = agents[index][0].rsplit(' — ', 1)[-1]
-                    mark = {'закрыт': '×', 'готов': '✓', 'ошибка': '!', 'прерван': '■'}.get(state, '?')
-                    name += ' ' + mark
-                color = 117 if style in ('selected', 'working') else 246 if style == 'closed' else 252
-                parts.append((250, '   '))
-                parts.append((color, name, style.native))
     right = []
     stand = data.get('environment')
     if stand:
@@ -457,6 +467,50 @@ def panel_header(width, info, options, overview):
     if browser and (not right or width >= 120):
         ok = browser == 'браузер: CLI проверен'
         right.append((151 if ok else 210, ('    ' if right else '') + ('✓ браузер' if ok else browser)))
+    if len(agents) > 1:
+        running = sum(style.running for _, style in agents[1:])
+        unknown = sum(name.endswith(' — статус неизвестен') for name, _ in agents[1:])
+        available = max(12, width - sum(cell_width(text) for _, text in right) - 6)
+        count = f'Субагенты в работе: {running}' if available >= 100 else f'В работе: {running}'
+        if unknown:
+            count += f'   неизвестно: {unknown}'
+        if sum(cell_width(text) for _, text in parts) + len(count) + 35 > available:
+            parts = parts[:1]
+        if cell_width(parts[0][1]) + len(count) + 19 > available:
+            parts = []
+        if available < len(count) + 2:
+            count = f'● {running}'
+        if parts:
+            parts.append((250, '   '))
+        parts.append((117 if running else 250, count + ' ▸', None))
+        remaining = available - sum(cell_width(part[1]) for part in parts)
+        for index, (label, style) in enumerate(agents):
+            name, _, state = label.removeprefix('▶ ').rpartition(' — ')
+            if not index:
+                name = 'Основной'
+            if style == 'selected':
+                name = '▶ ' + name
+            if style.running:
+                name += ' ●'
+            elif index:
+                mark = {'закрыт': '×', 'готов': '✓', 'ошибка': '!', 'прерван': '■'}.get(state, '?')
+                name += ' ' + mark
+            color = 117 if style in ('selected', 'working') else 246 if style == 'closed' else 252
+            space = 3 + cell_width(name)
+            reserve = len(f'   +{len(agents) - index - 1}') if index + 1 < len(agents) else 0
+            if space + reserve > remaining:
+                parts.append((117, f'   +{len(agents) - index}', None))
+                break
+            parts.append((250, '   '))
+            parts.append((color, name, style.native))
+            remaining -= space
+            if style.finished and available >= 100:
+                stamp = datetime.datetime.fromtimestamp(style.finished)
+                fmt = '%H:%M' if stamp.date() == datetime.date.today() else '%d.%m %H:%M'
+                clock = ' ' + stamp.strftime(fmt)
+                if len(clock) + reserve <= remaining:
+                    parts.append((248, clock))
+                    remaining -= len(clock)
     return panel_line(width, '', parts, right)
 
 
@@ -775,6 +829,7 @@ def footer_thread_id(text):
     # Native footer may put thread-id last and truncate it to the available width.
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     for index, line in enumerate(reversed(lines[-3:])):
+        line = line.removeprefix('· ')
         match = re.fullmatch(r'([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:\s+·.*)?', line)
         if match and (index == 0 or ' · ' in line):
             return match[1]
@@ -805,13 +860,45 @@ def visible_agent(run, home):
         return None
     prefix = [tmux, '-L', 'codex-tools-' + run, '-f', '/dev/null']
     try:
-        size = subprocess.run([*prefix, 'display-message', '-p', '-t', 'codex', '#{pane_height} #{cursor_y}'], capture_output=True, text=True, timeout=1)
+        size = subprocess.run(
+            [
+                *prefix,
+                'list-panes',
+                '-t',
+                'codex',
+                '-f',
+                '#{!=:#{pane_modal_flag},1}',
+                '-F',
+                '#{pane_id} #{pane_height} #{cursor_y}',
+            ],
+            capture_output=True,
+            text=True,
+            timeout=1,
+        )
         fields = size.stdout.strip().split()
-        if size.returncode or len(fields) != 2 or not all(field.isdigit() for field in fields):
+        if (
+            size.returncode or len(fields) != 3
+            or not re.fullmatch(r'%[0-9]+', fields[0])
+            or not all(field.isdigit() for field in fields[1:])
+        ):
             return None
-        height, cursor = map(int, fields)
-        captured = subprocess.run([*prefix, 'capture-pane', '-p', '-t', 'codex', '-S', str(max(0, min(cursor, height - 8))), '-E', str(height - 1)],
-                                  capture_output=True, text=True, timeout=1)
+        height, cursor = map(int, fields[1:])
+        captured = subprocess.run(
+            [
+                *prefix,
+                'capture-pane',
+                '-p',
+                '-t',
+                fields[0],
+                '-S',
+                str(max(0, min(cursor, height - 8))),
+                '-E',
+                str(height - 1),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=1,
+        )
         return footer_thread_id(captured.stdout) if captured.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -914,7 +1001,23 @@ def main():
             installed_tmux = home / '.local/share/codex-tools/tmux/bin/tmux'
             tmux = str(installed_tmux) if installed_tmux.is_file() else shutil.which('tmux')
             try:
-                check = subprocess.run([tmux, '-L', 'codex-tools-' + args.run, 'list-panes', '-t', 'codex', '-F', '#{pane_dead}'], capture_output=True, text=True, timeout=1) if tmux else None
+                check = subprocess.run(
+                    [
+                        tmux,
+                        '-L',
+                        'codex-tools-' + args.run,
+                        'list-panes',
+                        '-t',
+                        'codex',
+                        '-f',
+                        '#{!=:#{pane_modal_flag},1}',
+                        '-F',
+                        '#{pane_dead}',
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=1,
+                ) if tmux else None
                 if (state / 'exit-code').exists() or check is None or check.returncode or check.stdout.strip() != '0':
                     live_since = None
             except (OSError, subprocess.TimeoutExpired):

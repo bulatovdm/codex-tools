@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 
 with patch.object(sys, 'path', [str(pathlib.Path(__file__).parents[1] / 'scripts'), *sys.path]):
     import agent_nav as nav
+    import agent_popup
     import status
 
 
@@ -116,3 +117,38 @@ class NavigationTests(unittest.TestCase):
         self.assertIn('#[range=user|' + nav.agent_key(ROOT) + ']Основной#[norange]', line)
         self.assertIn('#[range=user|' + nav.agent_key(TARGET) + ']Test ●#[norange]', line)
         self.assertNotIn(nav.agent_key(OTHER), line)
+
+
+class AgentPopupTests(unittest.TestCase):
+    def setUp(self):
+        self.rows = agent_popup.entries([
+            ('Основной: title', status.AgentStyle('main', ROOT)),
+            ('Test — работает', status.AgentStyle('working', TARGET, True)),
+            ('▶ Test — готов', status.AgentStyle('selected', OTHER, finished=100)),
+            ('закрыты: 0', False),
+        ])
+
+    def choose(self, keys, click_y=None):
+        screen = Mock()
+        screen.getmaxyx.return_value = (6, 60)
+        screen.getch.side_effect = keys
+        mouse = (0, 3, click_y, 0, agent_popup.curses.BUTTON1_PRESSED)
+        with patch.object(agent_popup.curses, 'curs_set'), \
+                patch.object(agent_popup.curses, 'mousemask'), \
+                patch.object(agent_popup.curses, 'mouseinterval'), \
+                patch.object(agent_popup.curses, 'has_colors', return_value=False), \
+                patch.object(agent_popup.curses, 'getmouse', return_value=mouse):
+            return agent_popup.popup(screen, lambda: self.rows)
+
+    def test_selects_by_click_after_scrolling_past_first_page(self):
+        self.assertEqual(len(self.rows), 3)
+        self.assertEqual(self.rows[1][2], 'работает')
+        self.assertTrue(self.rows[2][2].startswith('готов'))
+        keys = [agent_popup.curses.KEY_END, agent_popup.curses.KEY_MOUSE]
+        self.assertEqual(self.choose(keys, 3), OTHER)
+
+    def test_keyboard_selection_and_cancel(self):
+        self.assertEqual(self.choose([agent_popup.curses.KEY_DOWN, 10]), TARGET)
+        self.assertEqual(self.choose([10]), ROOT)
+        self.assertIsNone(self.choose([27]))
+        self.assertIsNone(self.choose([agent_popup.curses.KEY_MOUSE, ord('q')], 0))

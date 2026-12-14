@@ -67,8 +67,14 @@ class Screen(NamedTuple):
 
 
 class Terminal:
-    def __init__(self, tmux, run):
+    def __init__(self, tmux, run, after_popup=False):
         self.prefix = [tmux, '-L', 'codex-tools-' + run, '-f', '/dev/null']
+        if after_popup:
+            deadline = time.monotonic() + 1
+            while self.call('display-message', '-p', '-t', 'codex', '#{window_modal_pane}').strip():
+                if time.monotonic() >= deadline:
+                    raise Blocked('Окно ещё открыто')
+                time.sleep(.025)
         self.pane = self.call('display-message', '-p', '-t', 'codex', '#{pane_id}').strip()
         if not re.fullmatch(r'%[0-9]+', self.pane):
             raise Blocked('Панель Codex не найдена')
@@ -203,12 +209,12 @@ def navigate(terminal, family, key):
     )
 
 
-def main(tmux, run, key):
+def main(tmux, run, key, mode=None):
     if not re.fullmatch('[a-f0-9]{32}', run) or not re.fullmatch('a[a-f0-9]{14}', key):
         return
     home = pathlib.Path.home()
     directory = home / '.local/share/codex-tools/runs' / run
-    terminal = Terminal(tmux, run)
+    terminal = Terminal(tmux, run, after_popup=mode == '--after-popup')
     with (directory / 'agent-nav.lock').open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
