@@ -1,6 +1,6 @@
 [mcp_servers.work_worker]
 command = "work-worker"
-args = [ "mcp", "--session-source", "codex-tools" ]
+args = ["mcp", "--session-source", "codex-tools"]
 env_vars = [ "CODEX_TOOLS_RUN", "WORK_WORKER_HOME" ]
 enabled = true
 startup_timeout_sec = 30
@@ -34,7 +34,15 @@ command = "hubhead-mcp"
 args = [ "serve" ]
 
 [[hooks.PostToolUse]]
+
 [[hooks.PostToolUse.hooks]]
 type = "command"
 command = "work-worker urgent-hook"
+timeout = 3
+
+[[hooks.UserPromptSubmit]]
+
+[[hooks.UserPromptSubmit.hooks]]
+type = "command"
+command = "work-worker prompt-hook"
 timeout = 3
