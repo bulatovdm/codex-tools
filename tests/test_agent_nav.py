@@ -71,6 +71,48 @@ class NavigationTests(unittest.TestCase):
         nav.navigate(terminal, FAMILY, nav.agent_key(TARGET))
         self.assertEqual(terminal.sent, ['PageDown', 'Up', 'Enter'])
 
+    def test_search_can_cross_initial_page_after_home(self):
+        # The picker opens on Socrates (17). Home and two PageDown presses
+        # lead back to the same eight rows, with Kant still below the fold.
+        ids = [f'00000000-0000-4000-8000-{i:012d}' for i in range(20)]
+
+        def page(first, cursor):
+            rows = []
+            if first > 1:
+                rows.append('↑')
+            for n in range(first, first + 8):
+                marker = '›' if n == cursor else ' '
+                digit = f'{n}.' if n < 10 else '  '
+                rows.append(f'{marker} {digit} • Agent{n}  {ids[n]}')
+            if first + 7 < 19:
+                rows.append('↓')
+            return picker(*rows)
+
+        initial = page(10, 17)
+        last = page(12, 19)
+        selected = page(12, 18)
+        terminal = FakeTerminal(
+            initial,
+            page(1, 1),
+            page(2, 9),
+            initial,
+            last,
+            last,
+            selected,
+            selected,
+            composer(ids[18]),
+        )
+        nav.navigate(terminal, ids[1:], nav.agent_key(ids[18]))
+        self.assertEqual(terminal.sent, ['Home', 'PageDown', 'PageDown', 'PageDown', 'Up', 'Enter'])
+
+    def test_repeated_forward_page_still_stops_without_selection(self):
+        first = picker('› 1. • Main  ' + ROOT, '↓')
+        second = picker('↑', '› 2. • Other  ' + OTHER, '↓')
+        terminal = FakeTerminal(first, second, first)
+        with self.assertRaises(nav.Blocked):
+            nav.navigate(terminal, FAMILY, nav.agent_key(TARGET))
+        self.assertEqual(terminal.sent, ['PageDown', 'PageDown'])
+
     def test_draft_wrong_family_and_stale_target_do_not_send_keys(self):
         for view in (composer(draft='draft'), composer('unknown'), composer(draft='Ask Codex to do anything')):
             terminal = FakeTerminal(view)

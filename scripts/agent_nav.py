@@ -153,16 +153,18 @@ def pick(terminal, screen, target):
             terminal.send('Enter')
             return
 
-        page = tuple(rows)
-        if page in visited:
-            break
         if not visited and '↑' in screen.lines:
             key = 'Home'
         elif '↓' in screen.lines:
             key = 'PageDown'
         else:
             break
-        visited.add(page)
+        # After Home, a forward scan can legitimately revisit the initial
+        # page. Stop only if we would repeat the same move on that page.
+        move = (key, tuple(rows))
+        if move in visited:
+            break
+        visited.add(move)
         terminal.send(key)
         screen = terminal.wait(
             lambda view: view.entries() != rows,
