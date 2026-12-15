@@ -2,10 +2,15 @@
 
 import argparse
 import collections
+import ctypes
 import curses
+import errno
+import functools
 import os
 import re
 import subprocess
+import sys
+import time
 
 
 Process = collections.namedtuple('Process', 'pid parent tty elapsed name')
@@ -59,8 +64,90 @@ def command_labels(jobs):
     ]
 
 
+def process_name(executable):
+    return re.sub(r'[^\w.+ -]', '?', os.path.basename(executable))[:48]
+
+
+class BSDInfo(ctypes.Structure):
+    """proc_bsdinfo from the macOS sys/proc_info.h header."""
+
+    _fields_ = [
+        ('flags', ctypes.c_uint32),
+        ('status', ctypes.c_uint32),
+        ('exit_status', ctypes.c_uint32),
+        ('pid', ctypes.c_uint32),
+        ('ppid', ctypes.c_uint32),
+        ('_credentials_and_reserved', ctypes.c_uint32 * 7),
+        ('comm', ctypes.c_char * 16),
+        ('name', ctypes.c_char * 32),
+        ('_files_and_group', ctypes.c_uint32 * 3),
+        ('tty', ctypes.c_uint32),
+        ('_foreground_group_and_nice', ctypes.c_uint32 * 2),
+        ('started', ctypes.c_uint64),
+        ('microseconds', ctypes.c_uint64),
+    ]
+
+
+PROC_PIDTBSDINFO = 3
+SZOMB = 5
+
+
+@functools.lru_cache(maxsize=1)
+def libproc():
+    lib = ctypes.CDLL(None, use_errno=True)
+    lib.proc_listchildpids.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+    lib.proc_pidinfo.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.c_int,
+    ]
+    return lib
+
+
+def elapsed_time(seconds):
+    days, rest = divmod(max(0, seconds), 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, seconds = divmod(rest, 60)
+    prefix = f'{days}-' if days else ''
+    if days or hours:
+        prefix += f'{hours:02d}:'
+    return prefix + f'{minutes:02d}:{seconds:02d}'
+
+
+def mac_children(parent):
+    lib = libproc()
+    capacity = 32
+    while True:
+        pids = (ctypes.c_int * capacity)()
+        count = lib.proc_listchildpids(parent, pids, ctypes.sizeof(pids))
+        if count < 0:
+            raise OSError(ctypes.get_errno(), 'proc_listchildpids')
+        if count < capacity:
+            break
+        capacity *= 2
+
+    now = int(time.time())
+    children = []
+    for pid in pids[:count]:
+        info = BSDInfo()
+        size = ctypes.sizeof(info)
+        ctypes.set_errno(0)
+        read = lib.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, ctypes.byref(info), size)
+        if read != size:
+            if read <= 0 and ctypes.get_errno() == errno.ESRCH:
+                continue  # The child exited between enumeration and lookup.
+            raise OSError(ctypes.get_errno(), 'proc_pidinfo')
+        if info.pid != pid or info.ppid != parent or info.status == SZOMB:
+            continue
+        name = process_name(os.fsdecode(info.name or info.comm))
+        children.append(Process(pid, parent, info.tty, elapsed_time(now - info.started), name))
+    return children
+
+
 def process_groups(text, pane_pid):
-    """One entry per direct tool process. Keep its subprocesses together."""
+    """Parse the portable ps snapshot on non-macOS platforms."""
     children = collections.defaultdict(list)
     for line in text.splitlines():
         fields = line.split(None, 5)
@@ -69,10 +156,13 @@ def process_groups(text, pane_pid):
         pid, parent, tty, elapsed, state, executable = fields
         if not pid.isdigit() or not parent.isdigit() or state.startswith('Z'):
             continue
-        name = os.path.basename(executable)
-        name = re.sub(r'[^\w.+ -]', '?', name)[:48]
+        name = process_name(executable)
         children[int(parent)].append(Process(int(pid), int(parent), tty, elapsed, name))
+    return collect_groups(pane_pid, children.__getitem__, details=True)
 
+
+def collect_groups(pane_pid, children, *, details):
+    """One entry per direct tool process. Only expand descendants in the popup."""
     # launch.py waits for the CLI. Some installations add a node wrapper.
     current = pane_pid
     seen = set()
@@ -80,7 +170,7 @@ def process_groups(text, pane_pid):
         if current in seen:
             return None
         seen.add(current)
-        candidates = children.get(current, [])
+        candidates = children(current)
         cli = next((p for p in candidates if p.name == 'codex'), None)
         if cli:
             break
@@ -89,33 +179,43 @@ def process_groups(text, pane_pid):
         current = candidates[0].pid
 
     jobs, services = [], []
-    for process in children[cli.pid]:
+    seen.add(cli.pid)
+    for process in children(cli.pid):
         # Tool commands have a separate PTY or no controlling terminal.
         # Persistent integrations inherit the CLI terminal.
         group = services if process.tty == cli.tty else jobs
         names = [process.name]
-        queue = collections.deque(children[process.pid])
-        while queue:
-            child = queue.popleft()
-            if child.name not in names:
-                names.append(child.name)
-            queue.extend(children.pop(child.pid, []))
+        if details:
+            queue = collections.deque([process.pid])
+            while queue:
+                parent = queue.popleft()
+                if parent in seen:
+                    continue
+                seen.add(parent)
+                for child in children(parent):
+                    if child.name not in names:
+                        names.append(child.name)
+                    queue.append(child.pid)
         group.append((process, ' → '.join(names)))
     return jobs, services
 
 
 def snapshot(pane_pid, *, labels=False):
     try:
-        text = subprocess.check_output(
-            ['ps', '-ax', '-o', 'pid=,ppid=,tty=,etime=,state=,comm='],
-            text=True,
-            errors='replace',
-            timeout=1,
-            stderr=subprocess.DEVNULL,
-        )
-    except (OSError, subprocess.SubprocessError):
+        if sys.platform == 'darwin':
+            # Never fall back to a full system scan on a failed lookup.
+            groups = collect_groups(pane_pid, mac_children, details=labels)
+        else:
+            text = subprocess.check_output(
+                ['ps', '-ax', '-o', 'pid=,ppid=,tty=,etime=,state=,comm='],
+                text=True,
+                errors='replace',
+                timeout=1,
+                stderr=subprocess.DEVNULL,
+            )
+            groups = process_groups(text, pane_pid)
+    except (AttributeError, OSError, subprocess.SubprocessError):
         return None
-    groups = process_groups(text, pane_pid)
     if labels and groups:
         return command_labels(groups[0]), groups[1]
     return groups

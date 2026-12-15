@@ -174,12 +174,15 @@ while True:
 
         os.write(fd, b'draft')
         self.wait_for(lambda: draft() == 'draft')
+        # Alternate locations across cases so tmux does not combine the last
+        # dismissal and the next open into a double-click on the same button.
         for button, outside in [
             ((115, 29), (2, 2)),
             ((3, 26), (2, 2)),
             ((115, 29), (3, 26)),
-            ((3, 26), (115, 29)),
+            ((115, 29), (4, 30)),
             ((3, 26), (4, 30)),
+            ((3, 26), (115, 29)),
         ]:
             click(*button)
             self.wait_for(modal)
