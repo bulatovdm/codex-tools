@@ -1,0 +1,12 @@
+#!/bin/bash
+set -euo pipefail
+
+# Git invokes this hook before and after editing. Leave all other trailers intact.
+message=$1
+if LC_ALL=C grep -Fqi 'noreply@openai.com' "$message"; then
+    perl -0777 -i -pe '
+        if (s/^Co-Authored-By:[ \t]*Codex[ \t]+<noreply\@openai\.com>[ \t]*\r?(?:\n|\z)//gmi) {
+            s/(\r?\n)(?:[ \t]*\r?\n)+\z/$1/;
+        }
+    ' -- "$message"
+fi

@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+import argparse
 import datetime
 import json
 import os
@@ -7,6 +8,7 @@ import plistlib
 import shutil
 import subprocess
 import secrets
+import tempfile
 
 def install_files(home, source):
     target = home / '.local/share/codex-tools'
@@ -87,11 +89,69 @@ alias cx='"$HOME/.local/bin/codex-tools" run'
     }
     write(home / 'Library/LaunchAgents/com.dima.codex-browser-guard.plist', plistlib.dumps(agent))
 
+
+GIT_HOOK = 'hook.codex-tools-strip-signature'
+GIT_COMMAND = '"$HOME/.local/share/codex-tools/git-hooks/commit-msg"'
+GIT_EVENTS = ('prepare-commit-msg', 'commit-msg')
+
+
+def install_git_hook(home, source):
+    """Register alongside hookdir hooks, without changing core.hooksPath."""
+    help_text = subprocess.run(
+        ['git', 'hook', '-h'],
+        capture_output=True,
+        text=True,
+        env={**os.environ, 'LC_ALL': 'C'},
+    )
+    if 'hook list' not in help_text.stdout + help_text.stderr:
+        print('Git lacks configurable hooks. Skipping Codex signature cleanup.')
+        return False
+
+    def values(field):
+        result = subprocess.run(
+            ['git', 'config', '--global', '--get-all', GIT_HOOK + '.' + field],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode not in (0, 1):
+            result.check_returncode()
+        return result.stdout.splitlines()
+
+    commands = values('command')
+    events = values('event')
+    if (commands and commands != [GIT_COMMAND]) or set(events).difference(GIT_EVENTS):
+        raise RuntimeError('Conflicting global Git hook: ' + GIT_HOOK)
+    target = home / '.local/share/codex-tools/git-hooks/commit-msg'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_symlink():
+        raise RuntimeError('Refusing to overwrite a symlink: ' + str(target))
+    data = (source / 'scripts/git-hooks/commit-msg').read_bytes()
+    if not target.exists() or target.read_bytes() != data or not os.access(target, os.X_OK):
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as output:
+            output.write(data)
+            os.fchmod(output.fileno(), 0o700)
+        os.replace(output.name, target)
+    if not commands:
+        subprocess.run(['git', 'config', '--global', GIT_HOOK + '.command', GIT_COMMAND], check=True)
+    for event in GIT_EVENTS:
+        if event not in events:
+            subprocess.run(['git', 'config', '--global', '--add', GIT_HOOK + '.event', event], check=True)
+    return True
+
+
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--git-hook-only', action='store_true', help='Install only the global Git signature cleaner')
+    args = parser.parse_args()
     source = pathlib.Path(__file__).resolve().parents[1]
-    subprocess.run(['/usr/bin/python3', '-m', 'unittest', 'discover', '-s', str(source / 'tests')], check=True)
     home = pathlib.Path.home()
+    if args.git_hook_only:
+        if install_git_hook(home, source):
+            print('Installed Codex signature cleanup for Git.')
+        return
+    subprocess.run(['/usr/bin/python3', '-m', 'unittest', 'discover', '-s', str(source / 'tests')], check=True)
     install_files(home, source)
+    install_git_hook(home, source)
     subprocess.run([str(home / '.local/bin/codex-browser-guard')], check=True)
     subprocess.run(['/bin/zsh', '-n', str(home / '.local/share/codex-browser-guard/shell.zsh')], check=True)
     label = 'gui/' + str(os.getuid()) + '/com.dima.codex-browser-guard'
