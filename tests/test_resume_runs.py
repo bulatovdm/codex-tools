@@ -360,11 +360,15 @@ class ResumeRunsTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_reattach_applies_lifecycle_before_attachment(self):
+        marker = self.directory / 'normal-close'
+        marker.touch()
         self.invoke(['resume', SESSION])
-        hook = next(args for args in self.queried if 'set-hook' in args)
-        self.assertIn('set-option -t codex destroy-unattached on', hook)
+        self.assertFalse(marker.exists())
+        hook = next(args for args in self.queried if 'client-detached' in args)
+        self.assertIn('run-shell -b -d 1800', hook[-1])
+        self.assertTrue(any(args[-2:] == ['destroy-unattached', 'off'] for args in self.queried))
         binding = next(args for args in self.queried if 'bind-key' in args)
-        self.assertEqual(binding[-7:], ['set-option', '-t', 'codex', 'destroy-unattached', 'off', '\\;', 'detach-client'])
+        self.assertEqual(binding[-7:], ['set-option', '-t', 'codex', '@cx_keep', '1', '\\;', 'detach-client'])
 
     def test_finished_reattach_cleans_success_and_preserves_failure_diagnostics(self):
         for status in (0, 2, 130):

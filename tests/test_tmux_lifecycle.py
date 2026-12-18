@@ -63,7 +63,7 @@ while True:
         command = shlex.join(['/usr/bin/python3', str(program), str(self.directory)])
         self.command('new-session', '-d', '-s', 'codex', command)
         self.wait_for(lambda: (self.directory / 'started').exists())
-        self.module.configure_lifecycle(TMUX, self.directory)
+        self.module.configure_lifecycle(TMUX, self.directory, grace_seconds=1)
 
     def command(self, *args, check=True):
         return subprocess.run([*self.prefix, *args], check=check, capture_output=True, text=True)
@@ -85,6 +85,10 @@ while True:
     def alive(self):
         return self.command('has-session', '-t', 'codex', check=False).returncode == 0
 
+    def attached_count(self):
+        return self.command('display-message', '-p', '-t', 'codex',
+                            '#{session_attached}', check=False).stdout.strip()
+
     def attach(self):
         pid, fd = pty.fork()
         if pid == 0:
@@ -93,8 +97,7 @@ while True:
             os.execve(TMUX, [*self.prefix, 'attach-session', '-t', 'codex'], env)
         self.clients.append((pid, fd))
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 120, 0, 0))
-        self.wait_for(lambda: self.command('show-options', '-v', '-t', 'codex',
-                                          'destroy-unattached', check=False).stdout.strip() == 'on')
+        self.wait_for(lambda: self.attached_count() == '1')
         return fd
 
     def cleanup_server(self):
@@ -111,9 +114,10 @@ while True:
             except (ChildProcessError, ProcessLookupError):
                 pass
 
-    def test_window_close_destroys_session(self):
+    def test_window_close_expires_after_grace(self):
         fd = self.attach()
         os.close(fd)
+        self.wait_for(lambda: self.attached_count() == '0')
         self.wait_for(lambda: not self.alive())
 
     def test_agent_overview_has_own_status_row(self):
@@ -198,22 +202,32 @@ while True:
             self.module.attach_with_close_marker(TMUX, self.directory)
             os._exit(0)
         self.clients.append((pid, fd))
-        self.wait_for(lambda: self.command('show-options', '-v', '-t', 'codex',
-                                          'destroy-unattached', check=False).stdout.strip() == 'on')
+        self.wait_for(lambda: self.attached_count() == '1')
         os.close(fd)
+        self.wait_for(lambda: self.attached_count() == '0')
         self.wait_for(lambda: not self.alive())
         self.assertTrue(marker.exists())
 
     def test_explicit_detach_survives_and_next_window_close_ends_run(self):
         fd = self.attach()
         os.write(fd, b'\x02d')
-        self.wait_for(lambda: self.command('display-message', '-p', '-t', 'codex',
-                                          '#{session_attached}', check=False).stdout.strip() == '0')
+        self.wait_for(lambda: self.attached_count() == '0')
+        time.sleep(1.3)
         self.assertTrue(self.alive())
-        self.assertEqual(self.command('show-options', '-v', '-t', 'codex',
-                                      'destroy-unattached').stdout.strip(), 'off')
         fd = self.attach()
         os.close(fd)
+        self.wait_for(lambda: self.attached_count() == '0')
+        self.wait_for(lambda: not self.alive())
+
+    def test_resume_invalidates_old_deadline_even_after_another_disconnect(self):
+        os.close(self.attach())
+        self.wait_for(lambda: self.attached_count() == '0')
+        time.sleep(.6)
+        self.module.configure_lifecycle(TMUX, self.directory, grace_seconds=1)
+        os.close(self.attach())
+        self.wait_for(lambda: self.attached_count() == '0')
+        time.sleep(.6)
+        self.assertTrue(self.alive())
         self.wait_for(lambda: not self.alive())
 
     def test_ctrl_c_interrupts_active_then_exits_idle(self):

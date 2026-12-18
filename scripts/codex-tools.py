@@ -466,14 +466,36 @@ def selected_resume_arguments(arguments, native):
     return selected
 
 
-def configure_lifecycle(tmux, directory):
+def configure_lifecycle(tmux, directory, grace_seconds=30 * 60):
     prefix = [tmux, '-L', 'codex-tools-' + directory.name, '-f', '/dev/null']
-    # Arm only on attach: a freshly created detached server must survive setup.
-    subprocess.run([*prefix, 'set-hook', '-g', 'client-attached',
-                    'set-option -t codex destroy-unattached on'], check=True)
-    # Deliberate prefix+d preserves the run; closing the terminal does not.
-    subprocess.run([*prefix, 'bind-key', 'd', 'set-option', '-t', 'codex',
-                    'destroy-unattached', 'off', '\\;', 'detach-client'], check=True)
+
+    # A timer belongs to one attachment only. Reconfiguring on resume must
+    # preserve the counter until the new client actually connects.
+    attached = (
+        'set-option -Ft codex @cx_epoch "#{e|+:#{@cx_epoch},1}" ; '
+        'set-option -t codex @cx_keep 0'
+    )
+    # run-shell expands the single # now and leaves ## for if-shell at expiry.
+    # Run inside the server so a terminal hangup cannot take the timer with it.
+    expire = (
+        'if-shell -F -t codex '
+        '"##{&&:##{==:##{session_attached},0},##{==:##{@cx_epoch},#{@cx_epoch}}}" '
+        '"kill-session -t codex"'
+    )
+    detached = (
+        'if-shell -F -t codex "#{&&:#{==:#{session_attached},0},#{==:#{@cx_keep},0}}" '
+        f"{{ run-shell -b -d {grace_seconds} -C '{expire}' }}"
+    )
+    commands = [
+        ['set-option', '-qot', 'codex', '@cx_epoch', '0'],
+        ['set-option', '-qot', 'codex', '@cx_keep', '0'],
+        ['set-hook', '-g', 'client-attached', attached],
+        ['set-hook', '-g', 'client-detached', detached],
+        ['bind-key', 'd', 'set-option', '-t', 'codex', '@cx_keep', '1', '\\;', 'detach-client'],
+        ['set-option', '-t', 'codex', 'destroy-unattached', 'off'],
+    ]
+    for command in commands:
+        subprocess.run([*prefix, *command], check=True)
 
 
 def popup_command(prefix, command, width, height):
@@ -590,7 +612,8 @@ def configure_agent_status(tmux, directory):
 
 
 def attach_with_close_marker(tmux, directory):
-    """Record a terminal hangup before tmux destroys this private run."""
+    """Scope the hangup marker to the current terminal attachment."""
+    (directory / 'normal-close').unlink(missing_ok=True)
     previous = signal.getsignal(signal.SIGHUP)
 
     def terminal_closed(signum, frame):
@@ -764,7 +787,7 @@ def run(arguments):
     configure_lifecycle(tmux, directory)
     configure_agent_status(tmux, directory)
     print('Ctrl-C прерывает работу; на пустом вводе выходит. /quit — полный выход.')
-    print('Закрытие окна завершает запуск. Ctrl-B, затем D — сохранить в фоне.')
+    print('После закрытия окна можно вернуться через cx resume в течение 30 минут. Ctrl-B, затем D — без ограничения.')
     sys.stdout.flush()
     (directory / 'ready').touch()
     attached = attach_with_close_marker(tmux, directory)
