@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import pathlib
@@ -139,12 +140,94 @@ def install_git_hook(home, source):
     return True
 
 
+RESTORE_VERSION = '1.1.11'
+RESTORE_ORIGINAL = '71e211f93c5707254b3e33e381afe166399f53e1816006dbb9076eced28307dd'
+RESTORE_PREVIOUS = 'befbf599e3aced00e0e7abfa5c874a3947fa125ca669604d537b50668f068094'
+RESTORE_FIRST_PATCH = 'da8e01629ab4d692cf6b9aa994bb2927d3a0c67a9d83b093743e292abd0c1847'
+RESTORE_PATCHED = 'b3d06ed25509be99f344d447048c6d72ae286d1cb299f3dd03e5081c41ac6550'
+RESTORE_MODULES = {
+    'terminalCwd.js': '5a4f0867633a87c31501e6603276b43b18c1fb086a5cc180848dada3ad5b21c6',
+    'restoreTerminals.js': '1a4949a0f5e725e1e5325bfac489a6dc559720b40d1d0fb268898dd3a38d1498',
+}
+
+
+def patch_restore_startup(original, helper):
+    start = original.index(b'        if (config.runOnStartup')
+    end = original.index(b'exports.activate = activate;', start)
+    startup = b"""        if (config.runOnStartup && config.terminalWindows?.length) {
+            yield restoreMissing(
+                config,
+                vscode,
+                require("./terminalCwd").resolveTerminalCwd,
+                require("./utils").delay,
+            );
+        }
+    });
+}
+
+"""
+    return original[:start] + startup + helper + original[end:]
+
+
+def install_restore_terminals(home, source):
+    extensions = home / '.vscode/extensions'
+    name = 'ethansk.restore-terminals-' + RESTORE_VERSION
+    candidates = list(extensions.glob('ethansk.restore-terminals-*'))
+    root = extensions / name
+    if candidates != [root] or root.is_symlink():
+        print(f'Restore Terminals skipped. Expected a single installation of {RESTORE_VERSION}.')
+        return False
+    out = root / 'out'
+    target = out / 'extension.js'
+    if out.is_symlink() or target.is_symlink() or not target.is_file():
+        print('Restore Terminals skipped. Unexpected extension layout.')
+        return False
+    for module, expected in RESTORE_MODULES.items():
+        path = out / module
+        if not path.is_file() or path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            print(f'Restore Terminals skipped. Unexpected {module}.')
+            return False
+
+    original = target.read_bytes()
+    digest = hashlib.sha256(original).hexdigest()
+    if digest == RESTORE_PATCHED:
+        print('Restore Terminals already patched.')
+        return True
+    if digest not in (RESTORE_ORIGINAL, RESTORE_PREVIOUS, RESTORE_FIRST_PATCH):
+        print('Restore Terminals skipped. Unknown changes in extension.js.')
+        return False
+
+    helper = source / 'scripts/patches/restore-terminals.js'
+    updated = patch_restore_startup(original, helper.read_bytes())
+    if hashlib.sha256(updated).hexdigest() != RESTORE_PATCHED:
+        raise RuntimeError('Unexpected Restore Terminals patch result')
+    with tempfile.TemporaryDirectory(dir=out) as directory:
+        staged = pathlib.Path(directory) / target.name
+        staged.write_bytes(updated)
+        stamp = datetime.datetime.now().strftime('%Y%m%dT%H%M%S%f')
+        backup = home / '.local/share/codex-tools/backups' / (stamp + '-restore-terminals')
+        backup.mkdir(mode=0o700, parents=True)
+        shutil.copy2(target, backup / target.name)
+        staged.chmod(target.stat().st_mode & 0o777)
+        if target.is_symlink() or target.read_bytes() != original:
+            raise RuntimeError('Restore Terminals changed during installation')
+        staged.replace(target)
+    print(f'Patched Restore Terminals. Backup: {backup}')
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--git-hook-only', action='store_true', help='Install only the global Git signature cleaner')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--git-hook-only', action='store_true', help='Install only the global Git signature cleaner')
+    modes.add_argument('--restore-terminals-only', action='store_true', help='Patch only VS Code Restore Terminals')
     args = parser.parse_args()
     source = pathlib.Path(__file__).resolve().parents[1]
     home = pathlib.Path.home()
+    if args.restore_terminals_only:
+        if not install_restore_terminals(home, source):
+            raise SystemExit(1)
+        return
     if args.git_hook_only:
         if install_git_hook(home, source):
             print('Installed Codex signature cleanup for Git.')
@@ -152,6 +235,7 @@ def main():
     subprocess.run(['/usr/bin/python3', '-m', 'unittest', 'discover', '-s', str(source / 'tests')], check=True)
     install_files(home, source)
     install_git_hook(home, source)
+    install_restore_terminals(home, source)
     subprocess.run([str(home / '.local/bin/codex-browser-guard')], check=True)
     subprocess.run(['/bin/zsh', '-n', str(home / '.local/share/codex-browser-guard/shell.zsh')], check=True)
     label = 'gui/' + str(os.getuid()) + '/com.dima.codex-browser-guard'
