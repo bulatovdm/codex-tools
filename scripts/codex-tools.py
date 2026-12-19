@@ -498,14 +498,15 @@ def configure_lifecycle(tmux, directory, grace_seconds=30 * 60):
         subprocess.run([*prefix, *command], check=True)
 
 
-def popup_command(prefix, command, width, height):
+def popup_command(prefix, command, width, height, *, handles_escape=False):
     support = subprocess.run([*prefix, 'list-commands', 'new-pane'], capture_output=True, text=True)
     flags = None if support.returncode else re.search(r'new-pane .*?\[-([A-Za-z]+)\]', support.stdout or '')
-    if not flags or not set('OCDK') <= set(flags[1]):
+    options = 'OCK' if handles_escape else 'OCDK'
+    if not flags or not set(options) <= set(flags[1]):
         return ['display-popup', '-E', '-w', f'{width}%', '-h', f'{height}%', command]
     return [
         'new-pane',
-        '-OCDK',
+        '-' + options,
         '-x',
         f'{width}%',
         '-y',
@@ -540,7 +541,13 @@ def configure_background(tmux, directory):
     if result.returncode or not pane_pid.isdigit():
         return
     script = ['/usr/bin/python3', str(ROOT / 'background.py'), str(int(pane_pid))]
-    popup = popup_command(prefix, shlex.join([*script, '--popup']), 90, 70)
+    popup = popup_command(
+        prefix,
+        shlex.join([*script, '--popup']),
+        90,
+        70,
+        handles_escape=True,
+    )
     bind_status_click(prefix, 'MouseDown1StatusLeft', popup)
     subprocess.run([*prefix, 'bind-key', 'B', *popup], check=True)
     count = shlex.join(script)

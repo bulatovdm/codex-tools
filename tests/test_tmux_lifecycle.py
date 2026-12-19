@@ -135,6 +135,29 @@ while True:
 
 
     def test_click_background_opens_popup_without_sending_input_to_codex(self):
+        home = self.directory
+        run = home / '.local/share/codex-tools/runs' / home.name
+        run.mkdir(parents=True)
+        (run / 'session.json').write_text(json.dumps({'session_id': 'test-thread'}))
+        rollout = home / 'commands.jsonl'
+        item = {
+            'type': 'CommandExecution',
+            'id': 'test-call',
+            'command': ['python3', 'example.py'],
+            'exit_code': 0,
+            'aggregated_output': 'example-result',
+        }
+        record = {
+            'timestamp': '2026-12-19T10:00:00Z',
+            'type': 'event_msg',
+            'payload': {'type': 'item_completed', 'item': item},
+        }
+        rollout.write_text(json.dumps(record) + '\n')
+        with sqlite3.connect(home / 'state_5.sqlite') as db:
+            db.execute('CREATE TABLE threads (id TEXT, rollout_path TEXT)')
+            db.execute('INSERT INTO threads VALUES (?, ?)', ('test-thread', str(rollout)))
+        self.command('set-environment', '-t', 'codex', 'HOME', str(home))
+        self.command('set-environment', '-t', 'codex', 'CODEX_HOME', str(home))
         self.module.configure_background(TMUX, self.directory)
         self.command('set', '-g', 'mouse', 'on')
         self.command('set', '-g', 'status', '5')
@@ -154,7 +177,16 @@ while True:
         read_until('В фоне')
         os.write(fd, b'\x1b[<0;115;29M\x1b[<0;115;29m')
         read_until('Процессы запуска')
-        os.write(fd, b'q')
+        os.write(fd, b'h')
+        read_until('example.py')
+        os.write(fd, b'\r')
+        read_until('example-result')
+        data.clear()
+        os.write(fd, b'\x1b')
+        read_until('example.py')
+        self.assertNotIn(b'example-result', data)
+        os.write(fd, b'\x1b')
+        self.wait_for(lambda: not self.command('display-message', '-p', '#{window_modal_pane}').stdout.strip())
         self.assertTrue(self.alive())
 
     def test_click_outside_closes_both_modals_and_preserves_input(self):
